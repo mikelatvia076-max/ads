@@ -325,6 +325,8 @@ Clips play inside the page when tapped (X posts open on X).
             frame.allow =
                 "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen";
             frame.allowFullscreen = true;
+            // YouTube refuses to play (error 153) if the page sends no referrer
+            frame.referrerPolicy = "strict-origin-when-cross-origin";
 
             stage.innerHTML = "";
             stage.appendChild(frame);
@@ -408,7 +410,12 @@ Clips play inside the page when tapped (X posts open on X).
             throw new Error("Videos API returned invalid data.");
         }
 
-        return data.videos.filter(video => video && safeId(video) && safeUrl(video.url));
+        const list = data.videos.filter(video => video && safeId(video) && safeUrl(video.url));
+
+        list.source = data.source || "";
+        list.paused = Boolean(data.paused);
+
+        return list;
     }
 
     async function mountVideoRail(target, options) {
@@ -438,7 +445,7 @@ Clips play inside the page when tapped (X posts open on X).
         section.innerHTML = `
             <div class="hs-videos-head">
                 <h3>${esc(title)}</h3>
-                <span class="hs-videos-note">Kenyan TV stations on YouTube · last 24 hours</span>
+                <span class="hs-videos-note">Kenyan TV stations on YouTube · latest videos</span>
             </div>
             <p class="hs-videos-empty">⏳ Loading videos...</p>
         `;
@@ -459,7 +466,11 @@ Clips play inside the page when tapped (X posts open on X).
             if (!videos.length) {
 
                 section.querySelector(".hs-videos-empty").textContent =
-                    "No new TV station videos on this topic in the last 24 hours — check back soon.";
+                    videos.source === "missing-youtube-api-key"
+                        ? "Videos are not set up yet (the YouTube API key is missing on the server)."
+                        : videos.paused || videos.source === "youtube-api-paused"
+                            ? "Videos are temporarily unavailable because YouTube's daily limit was reached. They will be back soon."
+                            : "No new TV station videos on this topic right now — check back soon.";
 
                 return 0;
             }
