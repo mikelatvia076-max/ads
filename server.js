@@ -964,6 +964,31 @@ app.use((req, res, next) => {
     next();
 });
 
+// Puts the install banner on the home page, even if index.html does
+// not load pwa-register.js itself.
+app.get(["/", "/index.html"], (req, res, next) => {
+
+    fs.readFile(path.join(publicFolder, "index.html"), "utf8", (error, html) => {
+
+        if (error) return next();
+
+        let tags = "";
+
+        if (!html.includes('rel="manifest"')) {
+            tags += '<link rel="manifest" href="/manifest.json">';
+        }
+
+        if (!html.includes("pwa-register.js")) {
+            tags += '<script src="/pwa-register.js"></script>';
+        }
+
+        res.set("Cache-Control", "no-cache");
+        res.type("html").send(
+            html.replace(/<\/head>/i, match => `${tags}${match}`)
+        );
+    });
+});
+
 app.use(
     express.static(
         publicFolder
@@ -2822,8 +2847,8 @@ Feeds GET /api/university-videos (read by university-videos.js).
 
 RULES
   * A video is loaded once, stored on disk and kept for
-    VIDEO_MAX_AGE_HOURS (default 24). YouTube is not asked again for
-    the same list until then. After that it is removed:
+    VIDEO_MAX_AGE_HOURS (default 24). Station uploads are checked
+    hourly and topic searches every 6 hours. After that it is removed:
       - on every request (never served once expired),
       - by a purge job every 10 minutes (memory + disk),
       - and again when the file is loaded after a restart.
@@ -2831,13 +2856,13 @@ RULES
 
 WHERE VIDEOS COME FROM
   1. TV STATIONS (YOUTUBE_STATIONS)  - latest uploads of each
-     station, read once a day (about 1 quota unit per station).
+     station, read hourly (about 1 quota unit per station).
   2. TOPIC SEARCH - for HELB, KUCCPS, Scholarships, Jobs and the
      other categories, YouTube is searched for videos posted in the
      last 24h by ANY Kenyan channel. This is what fills the HELB /
      KUCCPS / Scholarship pages, because TV stations alone rarely
      post about them. Each topic is searched at most once per
-     VIDEO_MAX_AGE_HOURS (search costs 100 units).
+     6 hours (search costs 100 units).
 
 QUOTA SAFETY
   * Station -> channel lookups (100 units each) are saved to disk, so
@@ -2881,18 +2906,18 @@ const MIN_VIDEOS_PER_PAGE =
 const VIDEO_MAX_AGE_MS =
     VIDEO_MAX_AGE_HOURS * 3600000;
 
-// Station uploads and topic searches are re-read only when the stored
-// copy has expired.
+// New station uploads are checked every hour (about 2 quota units per
+// station). Videos already loaded stay stored for VIDEO_MAX_AGE_HOURS.
 const UNIVERSITY_VIDEOS_CACHE_MS =
-    VIDEO_MAX_AGE_MS;
+    60 * 60 * 1000;
 
 // When every station fails or nothing is found, retry after this.
 const UNIVERSITY_VIDEOS_EMPTY_RETRY_MS =
     60 * 60 * 1000;
 
-// Topic searches cost 100 units each.
+// Topic searches cost 100 units each, so they run every 6 hours.
 const TOPIC_SEARCH_CACHE_MS =
-    VIDEO_MAX_AGE_MS;
+    6 * 60 * 60 * 1000;
 
 const TOPIC_EMPTY_RETRY_MS =
     6 * 60 * 60 * 1000;
@@ -3009,6 +3034,25 @@ function videoExpiresAt(video) {
         video.storedAt || new Date(video.published).getTime() || 0;
 
     return new Date(stored + VIDEO_MAX_AGE_MS).toISOString();
+}
+
+// Adds newly loaded videos to the stored ones. A video already stored
+// keeps its first load time, so it is still removed 24h after that.
+function mergeVideos(stored, loaded) {
+
+    const byKey = new Map();
+
+    for (const video of [...freshOnly(stored), ...loaded]) {
+
+        const old = byKey.get(videoKey(video));
+
+        byKey.set(
+            videoKey(video),
+            old ? { ...video, storedAt: old.storedAt } : video
+        );
+    }
+
+    return [...byKey.values()];
 }
 
 function freshOnly(videos) {
@@ -3382,7 +3426,7 @@ async function refreshStationVideos() {
             if (result.status === "fulfilled") {
 
                 stationUploads.set(name, {
-                    videos: result.value,
+                    videos: mergeVideos(stationUploads.get(name)?.videos, result.value),
                     updatedAt: Date.now()
                 });
 
@@ -3493,10 +3537,14 @@ async function searchTopicVideos(topic) {
 
             // A search that found nothing is retried after 6 hours,
             // not after the full cache window.
+            const foundCount = videos.length;
+
+            videos = mergeVideos(cached?.videos, videos);
+
             topicSearchResults.set(topic, {
                 videos,
                 updatedAt:
-                    videos.length
+                    foundCount
                         ? Date.now()
                         : Date.now() - TOPIC_SEARCH_CACHE_MS +
                           Math.min(TOPIC_SEARCH_CACHE_MS, TOPIC_EMPTY_RETRY_MS)
@@ -3813,8 +3861,7 @@ loadVideoCacheFromDisk();
 // Sweep expired videos out of memory and disk every 10 minutes.
 setInterval(purgeExpiredVideos, VIDEO_PURGE_INTERVAL_MS).unref?.();
 
-// Loads videos for the main pages. Checked at startup and every hour,
-// but YouTube is only called once the stored copy has expired.
+// Loads videos for the main pages, at startup and every hour.
 function warmVideoCache() {
 
     if (!YOUTUBE_API_KEY) return Promise.resolve();
