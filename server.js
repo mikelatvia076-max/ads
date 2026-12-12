@@ -1121,11 +1121,11 @@ if (GIPHY_USING_DEMO_KEY) {
     );
 }
 
-function giphyEndpoint(q, limit) {
+function giphyEndpoint(q, limit, offset = 0) {
 
     return q
-        ? `https://api.giphy.com/v1/gifs/search?api_key=${GIPHY_API_KEY}&q=${encodeURIComponent(q)}&limit=${limit}&rating=pg-13`
-        : `https://api.giphy.com/v1/gifs/trending?api_key=${GIPHY_API_KEY}&limit=${limit}&rating=pg-13`;
+        ? `https://api.giphy.com/v1/gifs/search?api_key=${GIPHY_API_KEY}&q=${encodeURIComponent(q)}&limit=${limit}&offset=${offset}&rating=pg-13`
+        : `https://api.giphy.com/v1/gifs/trending?api_key=${GIPHY_API_KEY}&limit=${limit}&offset=${offset}&rating=pg-13`;
 }
 
 function giphyFailureMessage(status) {
@@ -1159,7 +1159,7 @@ app.get(
 
             const giphyRes =
                 await fetch(
-                    giphyEndpoint(q, limit),
+                    giphyEndpoint(q, limit, Math.min(Math.max(Number(req.query.offset) || 0, 0), 4999)),
                     { signal: AbortSignal.timeout(10000) }
                 );
 
@@ -1196,7 +1196,15 @@ app.get(
                     })
                 ).filter(g => g.url);
 
-            res.json({ gifs });
+            const next =
+                (Number(data.pagination?.offset) || 0) + (data.data || []).length;
+
+            res.json({
+                gifs,
+                next,
+                hasMore: (data.data || []).length > 0 &&
+                    next < (Number(data.pagination?.total_count) || 0)
+            });
 
         } catch (error) {
 

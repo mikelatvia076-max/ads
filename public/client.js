@@ -12746,23 +12746,38 @@ let gifsLoadedOnce = false;
 let gifSearchDebounce = null;
 let gifRequestToken = 0;
 
-async function loadGifs(query) {
+let gifQuery = "";
+let gifNextOffset = 0;
+let gifHasMore = false;
+let gifLoading = false;
+
+async function loadGifs(query, more = false) {
 
     if (!gifGrid) return;
+    if (more && (gifLoading || !gifHasMore)) return;
+    if (!more) {
+        gifQuery = query || "";
+        gifNextOffset = 0;
+        gifHasMore = false;
+    }
+    gifLoading = true;
 
     const myToken = ++gifRequestToken;
 
-    gifGrid.innerHTML = '<div class="emoji-empty-hint">Loading GIFs…</div>';
+    if (!more) gifGrid.innerHTML = '<div class="emoji-empty-hint">Loading GIFs…</div>';
 
     try {
 
-        const res = await fetch(`/api/gifs?q=${encodeURIComponent(query || "")}&limit=24`);
+        const res = await fetch(`/api/gifs?q=${encodeURIComponent(gifQuery)}&limit=24&offset=${gifNextOffset}`);
         let data = {};
         try { data = await res.json(); } catch (e) { /* non-JSON error page */ }
 
         if (myToken !== gifRequestToken) return; // a newer search superseded this one
 
+        gifLoading = false;
+
         if (!res.ok) {
+            if (more) return; // keep what is shown; the next scroll retries
             gifGrid.innerHTML = "";
             const err = document.createElement("div");
             err.className = "emoji-empty-hint";
@@ -12772,11 +12787,13 @@ async function loadGifs(query) {
             return;
         }
 
-        gifGrid.innerHTML = "";
+        if (!more) gifGrid.innerHTML = "";
 
         const gifs = data.gifs || [];
+        gifNextOffset = data.next || 0;
+        gifHasMore = Boolean(data.hasMore);
 
-        if (gifs.length === 0) {
+        if (gifs.length === 0 && !more) {
             const empty = document.createElement("div");
             empty.className = "emoji-empty-hint";
             empty.textContent = "No GIFs found.";
@@ -12808,11 +12825,21 @@ async function loadGifs(query) {
 
         if (myToken !== gifRequestToken) return;
 
+        gifLoading = false;
         console.error("GIF load failed:", err);
+        if (more) return;
 
         gifGrid.innerHTML =
             '<div class="emoji-empty-hint">Couldn\'t load GIFs. Check your connection.</div>';
     }
+}
+
+if (gifGrid) {
+    gifGrid.addEventListener("scroll", () => {
+        if (gifGrid.scrollHeight - gifGrid.scrollTop - gifGrid.clientHeight < 250) {
+            loadGifs(gifQuery, true);
+        }
+    });
 }
 
 if (gifSearch) {
@@ -15099,6 +15126,9 @@ function showCallUI(
         addParticipantBtn.hidden = false;
     }
 
+    const toVideoBtn = document.getElementById("toVideoBtn");
+    if (toVideoBtn) toVideoBtn.hidden = callType === "video";
+
     // a fresh call always starts full-screen, not minimized
     restoreCall();
 
@@ -15637,6 +15667,11 @@ if (speakerBtn) {
 // no video m-line in its SDP to swap a track into).
 
 async function toggleScreenShare() {
+
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+        showNiceAlert("Phone browsers can't share the screen. Use a computer to share.", { title: "Screen share", icon: "fa-desktop" });
+        return;
+    }
 
     if (!pc || currentCallType !== "video") {
 
@@ -16341,6 +16376,9 @@ socket.on(
                 new RTCSessionDescription(offer)
             );
 
+            const switchingToVideo = offer.toVideo && currentCallType !== "video";
+            if (switchingToVideo) showVideoLayout();
+
             await flushPendingIceCandidates();
 
             const answer =
@@ -16357,6 +16395,10 @@ socket.on(
                     answer: pc.localDescription
                 }
             );
+
+            if (switchingToVideo) {
+                showNiceAlert("This is now a video call. Tap the camera button to turn your camera on.", { title: "Video call", icon: "fa-video" });
+            }
 
         } catch (err) {
 
@@ -19212,3 +19254,56 @@ function offerPhoneRecorder() {
         input.click();
     });
 }
+
+
+// ---- switch a one-to-one voice call to video ----
+function showVideoLayout() {
+    currentCallType = "video";
+    if (remoteVideo) remoteVideo.style.display = "block";
+    if (callRemoteAvatar) callRemoteAvatar.classList.add("hidden");
+    if (floatingCallBubbleLabel) floatingCallBubbleLabel.textContent = "Video call";
+}
+
+async function switchToVideo() {
+    if (!pc || !localStream || !callPartnerId || cameraTrack) return;
+    if (groupPeers.size > 0) {
+        showNiceAlert("Switching to video works in one-to-one calls only.", { title: "Video call", icon: "fa-video" });
+        return;
+    }
+    if (!pc.remoteDescription || pc.signalingState !== "stable") return; // not answered yet
+
+    const conn = pc;
+    let track;
+    try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" } });
+        track = stream.getVideoTracks()[0];
+    } catch (err) {
+        showNiceAlert(mediaErrorMessage(err), { title: "Camera", icon: "fa-video" });
+        return;
+    }
+    // the call may have ended while the permission prompt was open
+    if (pc !== conn || conn.signalingState !== "stable" || cameraTrack) {
+        track.stop();
+        return;
+    }
+
+    cameraTrack = track;
+    localStream.addTrack(track);
+    conn.addTrack(track, localStream);
+    showVideoLayout();
+    if (localVideo) {
+        localVideo.srcObject = localStream;
+        localVideo.style.display = "block";
+    }
+    const button = document.getElementById("toVideoBtn");
+    if (button) button.hidden = true;
+
+    const offer = await conn.createOffer();
+    await conn.setLocalDescription(boostAudioQuality(offer));
+    socket.emit("call-renegotiate-offer", {
+        toId: callPartnerId,
+        offer: { type: conn.localDescription.type, sdp: conn.localDescription.sdp, toVideo: true }
+    });
+}
+
+document.getElementById("toVideoBtn")?.addEventListener("click", switchToVideo);
