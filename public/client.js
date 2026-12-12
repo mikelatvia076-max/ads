@@ -19,6 +19,66 @@ const socket = io({
 const PUBLIC_SITE_URL = "https://ads-1-z5vy.onrender.com";
 
 // ============================================================
+// PHONE FIX: RESILIENT CAMERA / MIC REQUESTS (added)
+// Phones are stricter than laptops: a mic/camera request that is
+// too specific, or made while the camera is still being released,
+// fails there even though it works on a laptop. Every existing
+// navigator.mediaDevices.getUserMedia() call in this file now goes
+// through this wrapper, which retries once if the device was busy
+// and then tries plain constraints. Permission errors are never
+// retried, and "exact" requests are left alone so the call code's
+// own echo-cancellation fallback keeps working as before.
+// ============================================================
+(function installResilientGetUserMedia() {
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") return;
+    if (navigator.mediaDevices.__resilient) return;
+    const md = navigator.mediaDevices;
+    const original = md.getUserMedia.bind(md);
+    const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+    const hasExact = (value) =>
+        !!value && typeof value === "object" &&
+        Object.keys(value).some(key => key === "exact" || hasExact(value[key]));
+    md.getUserMedia = async function (constraints) {
+        try {
+            return await original(constraints);
+        } catch (firstError) {
+            let error = firstError;
+            window.lastMediaError = error;
+            const name = error && error.name;
+            // the person (or the phone) said no - retrying can't help
+            if (
+                name === "NotAllowedError" || name === "PermissionDeniedError" ||
+                name === "SecurityError" || name === "NotFoundError"
+            ) throw error;
+            // camera/mic still held by another app or a previous stream
+            if (name === "NotReadableError" || name === "AbortError") {
+                await sleep(700);
+                try {
+                    return await original(constraints);
+                } catch (secondError) {
+                    error = secondError;
+                    window.lastMediaError = error;
+                }
+            }
+            // callers that asked for "exact" handle their own fallback
+            if (hasExact(constraints)) throw error;
+            // last attempt: the plainest possible request
+            const plain = {};
+            if (constraints && constraints.audio) plain.audio = true;
+            if (constraints && constraints.video) plain.video = true;
+            if (!plain.audio && !plain.video) throw error;
+            try {
+                return await original(plain);
+            } catch (thirdError) {
+                window.lastMediaError = thirdError;
+                throw error;
+            }
+        }
+    };
+    md.__resilient = true;
+})();
+
+// ============================================================
 // THEME (light / dark) - WhatsApp Settings > Chats > Theme
 // ============================================================
 
@@ -6183,6 +6243,140 @@ async function openDeviceLinkScanner(confirmEvent, { title }) {
 }
 let deviceLinkScanConfirmEvent = null;
 
+// ============================================================
+// PHONE FIX: QR SCANNER (added - the functions above stay in
+// place; these take over because they are assigned after them)
+// ============================================================
+
+// The browser remembers a "Block" for the camera/microphone and never
+// asks again; a website cannot undo it, only the person can in the
+// phone's site settings - so show exactly how.
+let mediaHelpShownOnce = false;
+function showMediaBlockedHelp(what, force) {
+    if (!force && mediaHelpShownOnce) return;
+    mediaHelpShownOnce = true;
+    const isApple = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+    const steps = isApple
+        ? "On iPhone: tap the aA icon in Safari's address bar > Website Settings > set Camera and Microphone to Allow, then reload this page. If you added the site to your Home Screen: Settings > Safari > Camera and Microphone > Allow."
+        : "On Android: tap the lock icon beside the web address > Permissions > set Camera and Microphone to Allow, then reload this page. Still blocked? Open Settings > Apps > Chrome > Permissions > Camera and Microphone > Allow. If you use the installed app: press and hold its icon > App info > Permissions.";
+    showNiceAlert(steps, { title: `${what} is blocked`, icon: "fa-camera" });
+}
+
+async function cameraIsBlocked() {
+    try {
+        if (!navigator.permissions || !navigator.permissions.query) return false;
+        const result = await navigator.permissions.query({ name: "camera" });
+        return result.state === "denied";
+    } catch (e) {
+        return false;
+    }
+}
+
+// Adds the technical reason (e.g. NotAllowedError) so a failure on a
+// phone can be reported exactly.
+const describeCameraErrorBase = describeCameraError;
+describeCameraError = function (err) {
+    const reason = err && err.name ? ` [${err.name}]` : "";
+    return describeCameraErrorBase(err) + reason;
+};
+
+openDeviceLinkScanner = async function (confirmEvent, { title }) {
+    if (!deviceLinkScanModal) return;
+    const setStatus = (message, isError) => {
+        if (!deviceLinkScanStatus) return;
+        deviceLinkScanStatus.textContent = message;
+        deviceLinkScanStatus.classList.toggle("error", Boolean(isError));
+    };
+    stopDeviceLinkScanner();
+    if (deviceLinkScanTitle) deviceLinkScanTitle.textContent = title;
+    setStatus("Starting camera\u2026", false);
+    deviceLinkScanModal.classList.remove("hidden");
+    deviceLinkScanBusy = false;
+    deviceLinkScanConfirmEvent = confirmEvent;
+
+    if (!(await ensureQrScannerLibrary())) {
+        setStatus("The scanner couldn't load. Check your connection and reload the page, or use \"Scan from a photo\".", true);
+        return;
+    }
+    if (window.isSecureContext === false || !mediaDevicesAvailable()) {
+        setStatus("This page can't use the camera here. Open the site in Chrome or Safari over https, or use \"Scan from a photo\" below.", true);
+        return;
+    }
+    if (/FBAN|FBAV|Instagram|WhatsApp|TikTok|MicroMessenger/i.test(navigator.userAgent)) {
+        setStatus("This in-app browser blocks the camera. Open the site in Chrome or Safari, or use \"Scan from a photo\" below.", true);
+        return;
+    }
+    if (await cameraIsBlocked()) {
+        setStatus("Camera is blocked for this site. Allow it in your browser settings, or use \"Scan from a photo\" below.", true);
+        showMediaBlockedHelp("Camera", true);
+        return;
+    }
+    // let the modal lay out first - the scanner needs a visible box
+    await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 150)));
+    if (deviceLinkScanModal.classList.contains("hidden")) return;
+
+    const onDecoded = (decodedText) => handleDeviceLinkDecoded(decodedText, confirmEvent);
+    const ignore = () => {}; // fires on every frame with nothing found
+    const reader = deviceLinkScanModal.querySelector(".device-link-scan-reader");
+    const boxSize = Math.max(150, Math.min(240, Math.floor(((reader && reader.clientWidth) || 280) * 0.7)));
+    const config = { fps: 10, qrbox: { width: boxSize, height: boxSize } };
+
+    const isPermissionError = (err) =>
+        !!err && (err.name === "NotAllowedError" || err.name === "PermissionDeniedError" ||
+            /permission|denied/i.test(String(err.message || err)));
+
+    let lastError = null;
+    let started = false;
+    const tryStart = async (cameraConfig) => {
+        if (started || deviceLinkScanModal.classList.contains("hidden")) return;
+        const scanner = new Html5Qrcode("deviceLinkScanReader");
+        deviceLinkScanner = scanner;
+        try {
+            await scanner.start(cameraConfig, config, onDecoded, ignore);
+            started = true;
+        } catch (err) {
+            lastError = err;
+            try { scanner.clear(); } catch (e) {}
+            deviceLinkScanner = null;
+        }
+    };
+
+    // 1) rear camera by name (the form every phone browser accepts),
+    //    then the front camera
+    await tryStart({ facingMode: "environment" });
+    if (!started && !isPermissionError(lastError)) await tryStart({ facingMode: "user" });
+    // 2) some phones need a moment to release the camera - retry once
+    if (!started && !isPermissionError(lastError)) {
+        await new Promise(resolve => setTimeout(resolve, 600));
+        await tryStart({ facingMode: "environment" });
+    }
+    // 3) ask the library for the real camera list (this also triggers
+    //    the permission prompt) and open the back camera by its id
+    if (!started && !isPermissionError(lastError)) {
+        try {
+            const cameras = await Html5Qrcode.getCameras();
+            if (cameras && cameras.length) {
+                const ordered = cameras.slice().sort((a, b) =>
+                    (/back|rear|environment/i.test(b.label || "") ? 1 : 0) -
+                    (/back|rear|environment/i.test(a.label || "") ? 1 : 0));
+                for (const camera of ordered) {
+                    await tryStart(camera.id);
+                    if (started) break;
+                }
+            }
+        } catch (err) {
+            lastError = err;
+        }
+    }
+    if (!started) {
+        console.warn("QR scanner camera error:", lastError);
+        setStatus(describeCameraError(lastError), true);
+        if (isPermissionError(lastError)) showMediaBlockedHelp("Camera", true);
+        return;
+    }
+    setStatus("Point your camera at the QR code.", false);
+};
+
 // Fallback that needs no live camera permission at all: on a phone the
 // file picker opens the phone's own camera app, and the photo of the
 // QR gets decoded here.
@@ -9130,6 +9324,8 @@ function messagePreviewText(msg) {
         if (kind === "video") return "🎥 Video";
         if (kind === "audio") return "🎤 Voice message";
         if (kind === "gif") return "GIF";
+        if (kind === "location") return "📍 Location";
+        if (kind === "contact") return `👤 ${msg.attachment.name || "Contact"}`;
         if (kind === "sticker") return `${msg.attachment.emoji || "🙂"} Sticker`;
 
         return `📄 ${msg.attachment.name || "Document"}`;
@@ -10611,9 +10807,309 @@ function appendSystemMessage(
 // ATTACHMENTS
 // ============================================================
 
+
+// ============================================================
+// RICH ATTACHMENTS: photos / videos / GIFs sized like WhatsApp,
+// location cards, contact cards
+// ============================================================
+
+function openMediaLightbox(url, alt) {
+
+    const overlay = document.createElement("div");
+    overlay.className = "media-lightbox";
+
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = alt || "";
+
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "media-lightbox-close";
+    close.setAttribute("aria-label", "Close");
+    close.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+
+    const dismiss = () => {
+        overlay.remove();
+        document.removeEventListener("keydown", onKey);
+    };
+    const onKey = (e) => { if (e.key === "Escape") dismiss(); };
+
+    overlay.addEventListener("click", (e) => { if (e.target !== img) dismiss(); });
+    close.addEventListener("click", dismiss);
+    document.addEventListener("keydown", onKey);
+
+    overlay.appendChild(img);
+    overlay.appendChild(close);
+    document.body.appendChild(overlay);
+}
+
+function mediaUnavailable(label) {
+    const box = document.createElement("div");
+    box.className = "media-unavailable";
+    box.innerHTML = '<i class="fa-regular fa-circle-xmark"></i> ' + escapeHtml(label);
+    return box;
+}
+
+// OpenStreetMap tile mosaic centred on a point - no API key needed.
+// Builds a 3x3 grid of 256px tiles and offsets it so lat/lng sits in
+// the middle of the card.
+function buildStaticMap(lat, lng, width, height) {
+
+    const zoom = 15;
+    const n = Math.pow(2, zoom);
+    const latRad = lat * Math.PI / 180;
+
+    const xt = (lng + 180) / 360 * n;
+    const yt = (1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2 * n;
+
+    const tx = Math.floor(xt);
+    const ty = Math.floor(yt);
+
+    const map = document.createElement("div");
+    map.className = "location-map";
+    map.style.width = width + "px";
+    map.style.height = height + "px";
+
+    const grid = document.createElement("div");
+    grid.className = "location-map-grid";
+    // calc(50% ...) keeps the point centred even if the card shrinks on a narrow phone
+    grid.style.left = `calc(50% - ${256 + (xt - tx) * 256}px)`;
+    grid.style.top = `calc(50% - ${256 + (yt - ty) * 256}px)`;
+
+    for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+
+            const x = ((tx + dx) % n + n) % n;
+            const y = ty + dy;
+            if (y < 0 || y >= n) continue;
+
+            const tile = document.createElement("img");
+            tile.className = "location-tile";
+            tile.alt = "";
+            tile.loading = "lazy";
+            tile.draggable = false;
+            tile.style.left = ((dx + 1) * 256) + "px";
+            tile.style.top = ((dy + 1) * 256) + "px";
+            tile.src = `https://tile.openstreetmap.org/${zoom}/${x}/${y}.png`;
+            grid.appendChild(tile);
+        }
+    }
+
+    const pin = document.createElement("div");
+    pin.className = "location-pin";
+    pin.innerHTML = '<i class="fa-solid fa-location-dot"></i>';
+
+    map.appendChild(grid);
+    map.appendChild(pin);
+
+    return map;
+}
+
+function renderLocationCard(att) {
+
+    const lat = Number(att.lat);
+    const lng = Number(att.lng);
+
+    if (!isFinite(lat) || !isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+        return mediaUnavailable("Location unavailable");
+    }
+
+    const link = document.createElement("a");
+    link.className = "location-card";
+    link.href = `https://www.google.com/maps?q=${lat},${lng}`;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+
+    link.appendChild(buildStaticMap(lat, lng, 260, 150));
+
+    const info = document.createElement("div");
+    info.className = "location-info";
+
+    const acc = Number(att.accuracy);
+    const accText = isFinite(acc) && acc > 0 ? ` · ±${Math.round(acc)} m` : "";
+
+    info.innerHTML =
+        '<strong><i class="fa-solid fa-location-dot"></i> Location</strong>' +
+        `<span>${lat.toFixed(5)}, ${lng.toFixed(5)}${accText}</span>` +
+        '<span class="location-open">Tap to open in Maps</span>';
+
+    link.appendChild(info);
+
+    return link;
+}
+
+function buildVCard(name, phone) {
+
+    const esc = (v) => String(v).replace(/[\\;,]/g, (m) => "\\" + m).replace(/\r?\n/g, " ");
+
+    return [
+        "BEGIN:VCARD",
+        "VERSION:3.0",
+        `FN:${esc(name)}`,
+        `N:${esc(name)};;;;`,
+        phone ? `TEL;TYPE=CELL:${String(phone).replace(/[^\d+]/g, "")}` : "",
+        "END:VCARD"
+    ].filter(Boolean).join("\r\n");
+}
+
+function downloadVCard(name, phone) {
+
+    const blob = new Blob([buildVCard(name, phone)], { type: "text/vcard" });
+    const url = URL.createObjectURL(blob);
+
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = (name || "contact").replace(/[^\w\- ]+/g, "").trim().replace(/\s+/g, "_") + ".vcf";
+
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+function renderContactCard(att) {
+
+    const name = String(att.name || "Contact").slice(0, 80);
+    const phone = String(att.phone || "").trim().slice(0, 30);
+    const dialable = phone.replace(/[^\d+]/g, "");
+
+    const card = document.createElement("div");
+    card.className = "contact-card";
+
+    const top = document.createElement("div");
+    top.className = "contact-card-top";
+
+    const avatar = document.createElement("div");
+    avatar.className = "contact-card-avatar";
+    avatar.textContent = (name.trim()[0] || "?").toUpperCase();
+
+    const text = document.createElement("div");
+    text.className = "contact-card-text";
+
+    const nameEl = document.createElement("strong");
+    nameEl.textContent = name;
+    text.appendChild(nameEl);
+
+    const phoneEl = document.createElement("span");
+    phoneEl.textContent = phone ? (formatPhoneDisplay(phone) || phone) : "No number available";
+    text.appendChild(phoneEl);
+
+    top.appendChild(avatar);
+    top.appendChild(text);
+    card.appendChild(top);
+
+    const actions = document.createElement("div");
+    actions.className = "contact-card-actions";
+
+    const isInApp =
+        att.contactId &&
+        (!me || att.contactId !== me.id) &&
+        (friendProfiles[att.contactId] || usersOnline[att.contactId]);
+
+    if (isInApp) {
+        const msgBtn = document.createElement("button");
+        msgBtn.type = "button";
+        msgBtn.textContent = "Message";
+        msgBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            openChat(att.contactId, name);
+        });
+        actions.appendChild(msgBtn);
+    }
+
+    if (dialable) {
+        const callLink = document.createElement("a");
+        callLink.href = "tel:" + dialable;
+        callLink.textContent = "Call";
+        actions.appendChild(callLink);
+
+        const saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.textContent = "Save";
+        saveBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            downloadVCard(name, phone);
+        });
+        actions.appendChild(saveBtn);
+    }
+
+    if (actions.children.length) card.appendChild(actions);
+
+    return card;
+}
+
+// returns an element for the kinds handled here, or null so the
+// original renderAttachment code carries on
+function renderRichAttachment(att) {
+
+    const kind = att && att.kind;
+
+    if (kind === "location") return renderLocationCard(att);
+    if (kind === "contact") return renderContactCard(att);
+
+    if (kind === "gif") {
+
+        const img = document.createElement("img");
+        img.className = "gif-msg chat-media";
+        img.alt = "GIF";
+        img.loading = "lazy";
+        img.decoding = "async";
+        img.referrerPolicy = "no-referrer";
+        img.addEventListener("error", () => img.replaceWith(mediaUnavailable("GIF couldn't load")));
+        img.src = att.url;
+        return img;
+    }
+
+    if (kind === "image") {
+
+        const img = document.createElement("img");
+        img.className = "chat-media chat-image";
+        img.alt = att.name || "Photo";
+        img.loading = "lazy";
+        img.decoding = "async";
+        img.addEventListener("error", () => img.replaceWith(mediaUnavailable("Photo unavailable")));
+        img.addEventListener("click", (e) => {
+            e.stopPropagation();
+            openMediaLightbox(att.url, att.name);
+        });
+        img.src = att.url;
+        return img;
+    }
+
+    if (kind === "video") {
+
+        const video = document.createElement("video");
+        video.className = "chat-media chat-video";
+        video.controls = true;
+        video.playsInline = true;
+        video.setAttribute("playsinline", "");
+        video.preload = "metadata";
+        video.addEventListener("error", () => video.replaceWith(mediaUnavailable("Video unavailable")));
+        // #t=0.1 makes iOS Safari paint a first frame instead of a black box
+        video.src = att.url + "#t=0.1";
+        return video;
+    }
+
+    if (kind === "audio") {
+
+        const audio = document.createElement("audio");
+        audio.className = "chat-audio";
+        audio.controls = true;
+        audio.preload = "metadata";
+        audio.src = att.url;
+        return audio;
+    }
+
+    return null;
+}
+
 function renderAttachment(
     att
 ) {
+
+    const rich = renderRichAttachment(att);
+    if (rich) return rich;
 
     if (
         att.kind === "sticker"
@@ -11440,9 +11936,20 @@ async function loadGifs(query) {
     try {
 
         const res = await fetch(`/api/gifs?q=${encodeURIComponent(query || "")}&limit=24`);
-        const data = await res.json();
+        let data = {};
+        try { data = await res.json(); } catch (e) { /* non-JSON error page */ }
 
         if (myToken !== gifRequestToken) return; // a newer search superseded this one
+
+        if (!res.ok) {
+            gifGrid.innerHTML = "";
+            const err = document.createElement("div");
+            err.className = "emoji-empty-hint";
+            err.textContent = data.error || "GIFs are unavailable right now.";
+            gifGrid.appendChild(err);
+            console.error("GIF API error:", res.status, data);
+            return;
+        }
 
         gifGrid.innerHTML = "";
 
@@ -11467,6 +11974,8 @@ async function loadGifs(query) {
             img.src = gif.preview || gif.url;
             img.alt = "GIF";
             img.loading = "lazy";
+            img.referrerPolicy = "no-referrer";
+            img.addEventListener("error", () => { btn.style.display = "none"; });
 
             btn.appendChild(img);
             btn.addEventListener("click", () => sendGif(gif.url));
@@ -12539,6 +13048,17 @@ function promptUnblockMedia(requestOnce) {
 
 }
 
+// PHONE FIX (added): when the browser has the mic/camera on Block it
+// never shows an Allow prompt again, and the code above then skipped
+// silently. This wraps it so the person is told exactly how to turn it
+// back on. Everything above still runs exactly as before.
+const promptUnblockMediaBase = promptUnblockMedia;
+promptUnblockMedia = async function (requestOnce) {
+    try {
+        if (await mediaIsBlockedInBrowser()) showMediaBlockedHelp("Microphone or camera", false);
+    } catch (e) {}
+    return promptUnblockMediaBase(requestOnce);
+};
 // Set by getCallAudioStream when it had to fall back; shown once the
 // call screen is up (see notifyCallMediaLimited).
 let callMediaNotice = "";
@@ -16513,29 +17033,9 @@ if ($id("chatSearchPrevBtn")) $id("chatSearchPrevBtn").addEventListener("click",
 
     if ($id("attachLocationOption")) {
         $id("attachLocationOption").addEventListener("click", () => {
-
             menu.classList.add("hidden");
             if (!activeChat) return;
-
-            if (!navigator.geolocation) {
-                showNiceAlert("Location isn't available on this device.", { title: "Can't share location" });
-                return;
-            }
-
-            navigator.geolocation.getCurrentPosition(
-                (pos) => {
-                    socket.emit("chat-message", {
-                        toId: activeChat.id,
-                        attachment: {
-                            kind: "location",
-                            lat: pos.coords.latitude,
-                            lng: pos.coords.longitude
-                        }
-                    });
-                },
-                () => showNiceAlert("Couldn't get your location.", { title: "Location unavailable" })
-            );
-
+            openShareLocationModal();
         });
     }
 
@@ -16543,22 +17043,159 @@ if ($id("chatSearchPrevBtn")) $id("chatSearchPrevBtn").addEventListener("click",
 
 
 // ============================================================
-// SHARE CONTACT
+// SHARE LOCATION (WhatsApp-style: preview your position, then send)
 // ============================================================
+
+let pendingLocation = null;
+let locationRequestToken = 0;
+
+function openShareLocationModal() {
+
+    const modal = $id("shareLocationModal");
+    if (!modal) return;
+
+    pendingLocation = null;
+    locationRequestToken++;
+
+    const status = $id("shareLocationStatus");
+    const preview = $id("shareLocationPreview");
+    const sendBtn = $id("sendLocationBtn");
+
+    if (preview) preview.innerHTML = "";
+    if (sendBtn) sendBtn.disabled = true;
+
+    openModal(modal);
+
+    if (!navigator.geolocation) {
+        if (status) status.textContent = "Location isn't available on this device or browser.";
+        return;
+    }
+
+    if (!window.isSecureContext) {
+        if (status) status.textContent = "Location only works on a secure (https) connection.";
+        return;
+    }
+
+    if (status) status.textContent = "Finding your location…";
+
+    const myToken = locationRequestToken;
+
+    navigator.geolocation.getCurrentPosition(
+        (pos) => {
+
+            if (myToken !== locationRequestToken) return;
+
+            pendingLocation = {
+                lat: pos.coords.latitude,
+                lng: pos.coords.longitude,
+                accuracy: pos.coords.accuracy
+            };
+
+            if (preview) {
+                preview.innerHTML = "";
+                preview.appendChild(buildStaticMap(pendingLocation.lat, pendingLocation.lng, 300, 180));
+            }
+
+            if (status) {
+                status.textContent =
+                    `Send your current location · accurate to about ${Math.round(pendingLocation.accuracy)} m`;
+            }
+
+            if (sendBtn) sendBtn.disabled = false;
+        },
+        (err) => {
+
+            if (myToken !== locationRequestToken) return;
+
+            if (!status) return;
+
+            status.textContent =
+                err && err.code === 1
+                    ? "Location permission is blocked. Allow location for this site in your browser settings, then try again."
+                    : err && err.code === 3
+                        ? "Finding your location took too long. Move to an open area and try again."
+                        : "Couldn't get your location. Check that GPS/location is switched on.";
+        },
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 }
+    );
+}
+
+if ($id("closeShareLocationModal")) {
+    $id("closeShareLocationModal").addEventListener("click", () => {
+        locationRequestToken++;
+        closeModal($id("shareLocationModal"));
+    });
+}
+
+if ($id("sendLocationBtn")) {
+    $id("sendLocationBtn").addEventListener("click", () => {
+
+        if (!activeChat || !pendingLocation) return;
+
+        socket.emit("chat-message", {
+            toId: activeChat.id,
+            attachment: {
+                kind: "location",
+                lat: pendingLocation.lat,
+                lng: pendingLocation.lng,
+                accuracy: pendingLocation.accuracy
+            }
+        });
+
+        pendingLocation = null;
+        closeModal($id("shareLocationModal"));
+    });
+}
+
+
+// ============================================================
+// SHARE CONTACT
+// (a friend from the app, a contact from the phone's own contact
+// list via the Contact Picker, or a number typed in by hand)
+// ============================================================
+
+let selectedShareContactId = null;
+
+function sendContactAttachment(name, phone, contactId) {
+
+    if (!activeChat) return;
+
+    const attachment = {
+        kind: "contact",
+        name: String(name || "Contact").slice(0, 80),
+        phone: String(phone || "").slice(0, 30)
+    };
+
+    if (contactId) attachment.contactId = contactId;
+
+    socket.emit("chat-message", { toId: activeChat.id, attachment });
+}
 
 function openShareContactModal() {
 
     const modal = $id("shareContactModal");
     if (!modal) return;
 
+    selectedShareContactId = null;
+
     renderShareContactList("");
     if ($id("shareContactSearchInput")) $id("shareContactSearchInput").value = "";
+    if ($id("shareContactManualName")) $id("shareContactManualName").value = "";
+    if ($id("shareContactManualPhone")) $id("shareContactManualPhone").value = "";
+
+    // numbers for friends who are offline are fetched from the server
+    const missing = Object.keys(friendProfiles).filter(id => !getPersonPhone(id));
+    if (missing.length) socket.emit("get-contact-info", { ids: missing });
+
+    // the phone's contact list is only offered where the browser has it
+    const phoneBtn = $id("shareFromPhoneBtn");
+    if (phoneBtn) {
+        const supported = "contacts" in navigator && "ContactsManager" in window;
+        phoneBtn.classList.toggle("hidden", !supported);
+    }
 
     openModal(modal);
-
 }
-
-let selectedShareContactId = null;
 
 function renderShareContactList(query) {
 
@@ -16568,14 +17205,14 @@ function renderShareContactList(query) {
     const q = (query || "").toLowerCase();
 
     const friends = Object.keys(friendProfiles)
-        .map(id => ({ id, name: friendProfiles[id].name || "Friend" }))
+        .map(id => ({ id, name: friendProfiles[id].name || "Friend", phone: getPersonPhone(id) }))
         .filter(f => f.name.toLowerCase().includes(q));
 
     listEl.innerHTML = friends.length
         ? friends.map(f => `
             <label class="modal-picker-item">
-                <input type="radio" name="shareContactPick" data-id="${f.id}">
-                ${escapeHtml(f.name)}
+                <input type="radio" name="shareContactPick" data-id="${escapeAttr(f.id)}"${f.id === selectedShareContactId ? " checked" : ""}>
+                <span>${escapeHtml(f.name)}${f.phone ? `<small class="picker-sub"> ${escapeHtml(formatPhoneDisplay(f.phone) || f.phone)}</small>` : ""}</span>
             </label>
         `).join("")
         : '<div class="add-participant-empty">No friends to share yet.</div>';
@@ -16583,7 +17220,6 @@ function renderShareContactList(query) {
     listEl.querySelectorAll("input[type=radio]").forEach(radio => {
         radio.addEventListener("change", () => { selectedShareContactId = radio.dataset.id; });
     });
-
 }
 
 if ($id("shareContactSearchInput")) {
@@ -16602,17 +17238,58 @@ if ($id("sendContactBtn")) {
 
         const profile = friendProfiles[selectedShareContactId];
 
-        socket.emit("chat-message", {
-            toId: activeChat.id,
-            attachment: {
-                kind: "contact",
-                contactId: selectedShareContactId,
-                name: (profile && profile.name) || "Contact"
-            }
-        });
+        sendContactAttachment(
+            (profile && profile.name) || "Contact",
+            getPersonPhone(selectedShareContactId),
+            selectedShareContactId
+        );
 
         closeModal($id("shareContactModal"));
+    });
+}
 
+if ($id("shareFromPhoneBtn")) {
+    $id("shareFromPhoneBtn").addEventListener("click", async () => {
+
+        if (!activeChat) return;
+
+        try {
+
+            const picked = await navigator.contacts.select(["name", "tel"], { multiple: true });
+
+            if (!picked || !picked.length) return;
+
+            picked.slice(0, 10).forEach((c) => {
+                const name = (c.name && c.name[0]) || "Contact";
+                const phone = (c.tel && c.tel[0]) || "";
+                sendContactAttachment(name, phone, null);
+            });
+
+            closeModal($id("shareContactModal"));
+
+        } catch (err) {
+
+            if (err && err.name === "AbortError") return; // closed the picker
+
+            showNiceAlert("Couldn't open your phone's contacts.", { title: "Contacts unavailable" });
+        }
+    });
+}
+
+if ($id("sendManualContactBtn")) {
+    $id("sendManualContactBtn").addEventListener("click", () => {
+
+        const name = ($id("shareContactManualName").value || "").trim();
+        const phone = ($id("shareContactManualPhone").value || "").trim();
+        const digits = phone.replace(/\D/g, "");
+
+        if (!name || digits.length < 7 || digits.length > 15 || !/^[\d+\s().-]+$/.test(phone)) {
+            showNiceAlert("Enter a name and a valid phone number.", { title: "Check the details" });
+            return;
+        }
+
+        sendContactAttachment(name, phone, null);
+        closeModal($id("shareContactModal"));
     });
 }
 

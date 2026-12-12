@@ -8051,3 +8051,268 @@ html, body {
 #niceAlertMsg {
     white-space: pre-line;
 }
+
+/* =========================================================
+   CHAT MEDIA: photos, videos, GIFs, location, contacts
+   Sized like WhatsApp - a thumbnail inside the bubble, not the
+   full chat width. Tap a photo to view it full screen.
+========================================================= */
+
+.bubble .chat-media {
+    display: block;
+    width: auto;
+    height: auto;
+    max-width: min(280px, 100%);
+    max-height: 320px;
+    margin-top: 4px;
+    border-radius: 8px;
+    object-fit: contain;
+    background: rgba(0, 0, 0, 0.18);
+}
+
+.bubble .chat-image { cursor: zoom-in; }
+
+.bubble video.chat-video {
+    background: #000;
+    min-width: 200px;
+}
+
+.bubble .gif-msg {
+    max-width: min(220px, 100%);
+    max-height: 260px;
+}
+
+.bubble .chat-audio {
+    display: block;
+    width: 240px;
+    max-width: 100%;
+    margin-top: 4px;
+}
+
+/* rows holding media may be a little wider than text rows */
+.msg-row:has(.chat-media, .location-card, .contact-card) {
+    max-width: min(85%, 340px);
+}
+
+.media-unavailable {
+    margin-top: 4px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.18);
+    font-size: 13px;
+    opacity: 0.85;
+}
+
+/* ---- full-screen photo viewer ---- */
+
+.media-lightbox {
+    position: fixed;
+    inset: 0;
+    z-index: 10000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    background: rgba(0, 0, 0, 0.92);
+}
+
+.media-lightbox img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    border-radius: 4px;
+}
+
+.media-lightbox-close {
+    position: absolute;
+    top: max(12px, env(safe-area-inset-top));
+    right: 12px;
+    width: 40px;
+    height: 40px;
+    border: 0;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.15);
+    color: #fff;
+    font-size: 18px;
+    cursor: pointer;
+}
+
+/* ---- location card ---- */
+
+.location-card {
+    display: block;
+    width: 260px;
+    max-width: 100%;
+    margin-top: 4px;
+    border-radius: 8px;
+    overflow: hidden;
+    background: rgba(0, 0, 0, 0.18);
+    color: inherit;
+    text-decoration: none;
+}
+
+.location-map {
+    position: relative;
+    width: 260px;
+    max-width: 100%;
+    overflow: hidden;
+    background: #cfe3d4;
+}
+
+.location-map-grid {
+    position: absolute;
+    width: 768px;
+    height: 768px;
+}
+
+.location-tile {
+    position: absolute;
+    width: 256px;
+    height: 256px;
+    max-width: none;
+    user-select: none;
+}
+
+.location-pin {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -100%);
+    color: #ea4335;
+    font-size: 30px;
+    line-height: 1;
+    filter: drop-shadow(0 2px 2px rgba(0, 0, 0, 0.45));
+    pointer-events: none;
+}
+
+.location-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px 10px;
+    font-size: 12px;
+}
+
+.location-info strong { font-size: 13px; }
+.location-info .location-open { opacity: 0.7; }
+
+/* in the "Send location" dialog */
+.share-location-preview {
+    display: flex;
+    justify-content: center;
+    margin: 4px 0 10px;
+}
+
+.share-location-preview .location-map {
+    width: 100%;
+    border-radius: 10px;
+}
+
+/* ---- contact card ---- */
+
+.contact-card {
+    width: 240px;
+    max-width: 100%;
+    margin-top: 4px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.14);
+    overflow: hidden;
+}
+
+.contact-card-top {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px;
+}
+
+.contact-card-avatar {
+    flex: 0 0 auto;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(255, 255, 255, 0.22);
+    font-weight: 700;
+    font-size: 17px;
+}
+
+.contact-card-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.contact-card-text strong,
+.contact-card-text span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.contact-card-text span { font-size: 12px; opacity: 0.8; }
+
+.contact-card-actions {
+    display: flex;
+    border-top: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.contact-card-actions button,
+.contact-card-actions a {
+    flex: 1;
+    padding: 9px 4px;
+    border: 0;
+    border-right: 1px solid rgba(255, 255, 255, 0.12);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    text-align: center;
+    text-decoration: none;
+    cursor: pointer;
+}
+
+.contact-card-actions > :last-child { border-right: 0; }
+
+/* ---- share contact / location dialogs ---- */
+
+.modal-secondary-btn {
+    width: 100%;
+    margin: 4px 0 8px;
+    padding: 10px 12px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 10px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.modal-secondary-btn.hidden { display: none; }
+
+.picker-sub { opacity: 0.65; font-size: 12px; }
+
+.share-manual {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.share-manual input {
+    width: 100%;
+    padding: 10px 12px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 10px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+}
+
+@media (max-width: 600px) {
+    .bubble .chat-media { max-width: min(260px, 100%); max-height: 300px; }
+    .msg-row:has(.chat-media, .location-card, .contact-card) { max-width: 82%; }
+}

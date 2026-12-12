@@ -36,7 +36,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 
-    <link rel="stylesheet" href="nodi.css?v=6">
+    <link rel="stylesheet" href="nodi.css?v=7">
 
     <script src="/socket.io/socket.io.js"></script>
 
@@ -2456,6 +2456,34 @@
 
 
 <!-- =========================================================
+     SHARE LOCATION MODAL
+========================================================= -->
+
+<div id="shareLocationModal" class="modal-overlay hidden">
+
+    <div class="modal-card">
+
+        <div class="modal-head">
+            <strong>Send location</strong>
+            <button id="closeShareLocationModal" class="panel-close" aria-label="Close">
+                <i class="fa-solid fa-xmark"></i>
+            </button>
+        </div>
+
+        <div id="shareLocationPreview" class="share-location-preview"></div>
+
+        <div id="shareLocationStatus" class="modal-hint">Finding your location…</div>
+
+        <button id="sendLocationBtn" class="modal-primary-btn" disabled>
+            <i class="fa-solid fa-location-arrow"></i> Send your current location
+        </button>
+
+    </div>
+
+</div>
+
+
+<!-- =========================================================
      SHARE CONTACT MODAL
 ========================================================= -->
 
@@ -2475,8 +2503,12 @@
             <input id="shareContactSearchInput" type="text" placeholder="Search friends..." autocomplete="off">
         </div>
 
+        <button id="shareFromPhoneBtn" class="modal-secondary-btn hidden" type="button">
+            <i class="fa-solid fa-address-book"></i> Choose from my phone contacts
+        </button>
+
         <div class="modal-hint">
-            Select a contact to share
+            Select a friend from the app
         </div>
 
         <div id="shareContactList" class="modal-picker-list"></div>
@@ -2484,6 +2516,18 @@
         <button id="sendContactBtn" class="modal-primary-btn">
             Send contact
         </button>
+
+        <div class="modal-hint">
+            Or type a number
+        </div>
+
+        <div class="share-manual">
+            <input id="shareContactManualName" type="text" maxlength="40" placeholder="Name" autocomplete="off">
+            <input id="shareContactManualPhone" type="tel" maxlength="20" placeholder="Phone number" autocomplete="off">
+            <button id="sendManualContactBtn" class="modal-primary-btn" type="button">
+                Send this number
+            </button>
+        </div>
 
     </div>
 
@@ -2998,7 +3042,7 @@
 </div>
 
 
-<script src="client.js?v=6"></script>
+<script src="client.js?v=7"></script>
 
 </body>
 </html>

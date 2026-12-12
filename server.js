@@ -1105,6 +1105,40 @@ the browser; uses GIPHY's public API)
 const GIPHY_API_KEY =
     process.env.GIPHY_API_KEY || "dc6zaTOxFJmzC";
 
+const GIPHY_USING_DEMO_KEY =
+    !process.env.GIPHY_API_KEY;
+
+if (GIPHY_USING_DEMO_KEY) {
+
+    console.warn(
+        "GIFs: GIPHY_API_KEY is not set - using GIPHY's shared demo key, " +
+        "which is heavily rate-limited and often rejected. " +
+        "Create a free key at https://developers.giphy.com and add it to your environment."
+    );
+}
+
+function giphyEndpoint(q, limit) {
+
+    return q
+        ? `https://api.giphy.com/v1/gifs/search?api_key=${GIPHY_API_KEY}&q=${encodeURIComponent(q)}&limit=${limit}&rating=pg-13`
+        : `https://api.giphy.com/v1/gifs/trending?api_key=${GIPHY_API_KEY}&limit=${limit}&rating=pg-13`;
+}
+
+function giphyFailureMessage(status) {
+
+    if (status === 429) {
+        return GIPHY_USING_DEMO_KEY
+            ? "GIF search is rate-limited (the shared demo key is overloaded). Add your own GIPHY_API_KEY."
+            : "GIPHY says too many requests. Try again in a minute.";
+    }
+
+    if (status === 401 || status === 403) {
+        return "GIPHY rejected the API key. Check GIPHY_API_KEY.";
+    }
+
+    return "GIFs are unavailable right now.";
+}
+
 app.get(
     "/api/gifs",
     async (req, res) => {
@@ -1117,19 +1151,23 @@ app.get(
             const limit =
                 Math.min(Number(req.query.limit) || 24, 50);
 
-            const endpoint =
-                q
-                    ? `https://api.giphy.com/v1/gifs/search?api_key=${GIPHY_API_KEY}&q=${encodeURIComponent(q)}&limit=${limit}&rating=pg-13`
-                    : `https://api.giphy.com/v1/gifs/trending?api_key=${GIPHY_API_KEY}&limit=${limit}&rating=pg-13`;
-
             const giphyRes =
-                await fetch(endpoint);
+                await fetch(
+                    giphyEndpoint(q, limit),
+                    { signal: AbortSignal.timeout(10000) }
+                );
 
             if (!giphyRes.ok) {
 
-                throw new Error(
-                    `GIPHY responded with ${giphyRes.status}`
+                console.error(
+                    `GIF search: GIPHY responded ${giphyRes.status}` +
+                    (GIPHY_USING_DEMO_KEY ? " (using demo key)" : "")
                 );
+
+                return res.status(502).json({
+                    error: giphyFailureMessage(giphyRes.status),
+                    gifs: []
+                });
             }
 
             const data =
@@ -1150,7 +1188,7 @@ app.get(
                         height:
                             Number(g.images?.fixed_width?.height) || null
                     })
-                );
+                ).filter(g => g.url);
 
             res.json({ gifs });
 
@@ -1158,14 +1196,49 @@ app.get(
 
             console.error(
                 "GIF search error:",
-                error
+                error.message
             );
 
-            res.status(500).json({
-                error: "Unable to fetch GIFs.",
+            res.status(502).json({
+                error:
+                    error.name === "TimeoutError"
+                        ? "GIF search timed out. Try again."
+                        : "Unable to reach the GIF service from the server.",
                 gifs: []
             });
         }
+    }
+);
+
+// Open /api/gifs/status in a browser to see exactly why GIFs fail.
+app.get(
+    "/api/gifs/status",
+    async (req, res) => {
+
+        const result = {
+            usingDemoKey: GIPHY_USING_DEMO_KEY,
+            nodeVersion: process.version
+        };
+
+        try {
+
+            const r = await fetch(
+                giphyEndpoint("", 1),
+                { signal: AbortSignal.timeout(10000) }
+            );
+
+            result.giphyStatus = r.status;
+            result.ok = r.ok;
+            result.hint = r.ok ? "GIPHY is reachable and the key works." : giphyFailureMessage(r.status);
+
+        } catch (error) {
+
+            result.ok = false;
+            result.error = error.message;
+            result.hint = "The server could not reach api.giphy.com.";
+        }
+
+        res.json(result);
     }
 );
 
@@ -3772,6 +3845,50 @@ function broadcastChatUserList() {
     });
 }
 
+// Location and contact attachments are built in the browser, so they
+// are re-checked here before being stored and relayed. Every other
+// attachment kind (uploads, gifs, stickers, polls) passes through as before.
+function sanitizeAttachment(att) {
+
+    if (!att || typeof att !== "object") return null;
+
+    if (att.kind === "location") {
+
+        const lat = Number(att.lat);
+        const lng = Number(att.lng);
+
+        if (!isFinite(lat) || !isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+            return null;
+        }
+
+        const accuracy = Number(att.accuracy);
+
+        return {
+            kind: "location",
+            lat,
+            lng,
+            accuracy: isFinite(accuracy) && accuracy >= 0 ? Math.round(accuracy) : null
+        };
+    }
+
+    if (att.kind === "contact") {
+
+        const name = String(att.name || "").replace(/[\r\n]+/g, " ").trim().slice(0, 80);
+        const phone = String(att.phone || "").replace(/[^\d+\s().-]/g, "").trim().slice(0, 30);
+
+        if (!name) return null;
+
+        return {
+            kind: "contact",
+            name,
+            phone,
+            contactId: typeof att.contactId === "string" ? att.contactId.slice(0, 60) : null
+        };
+    }
+
+    return att;
+}
+
 io.on("connection", (socket) => {
 
     let chatUserId = null;
@@ -4568,13 +4685,17 @@ io.on("connection", (socket) => {
             id: nanoid(10),
             from,
             toId: payload.toId,
-            text: payload.text || null,
-            attachment: payload.attachment || null,
+            // a caption typed alongside a photo/video/file is stored as the message text
+            text: payload.text || (payload.caption ? String(payload.caption).slice(0, 1000) : null),
+            attachment: sanitizeAttachment(payload.attachment),
             replyTo: payload.replyTo || null,
             forwarded: !!payload.forwarded,
             mentions,
             at: Date.now()
         };
+
+        // nothing to send (e.g. a location with invalid coordinates)
+        if (!message.text && !message.attachment) return;
 
         // persist to disk so it's there next time either side opens
         // this conversation (after a refresh, reconnect, etc.), and
