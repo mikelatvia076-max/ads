@@ -12654,7 +12654,9 @@ function renderStickerCategoryBar() {
 
         btn.addEventListener("click", (e) => {
             e.stopPropagation();
+            const again = activeStickerPack === pack.key;
             activeStickerPack = pack.key;
+            if (pack.key === "mine" && (again || myStickersEmpty())) pickPhoneStickers();
             renderStickerCategoryBar();
             renderActiveStickerPack();
         });
@@ -12714,6 +12716,15 @@ function renderActiveStickerPack() {
 
         const wrap = document.createElement("div");
         wrap.className = "sticker-item-wrap";
+
+        if (isStickerUrl(emoji)) {
+            wrap.append(
+                makeStickerTile(emoji, () => sendPhotoSticker(emoji)),
+                makeStickerFavButton(emoji)
+            );
+            stickerGrid.appendChild(wrap);
+            return;
+        }
 
         const btn = document.createElement("button");
         btn.type = "button";
@@ -19320,8 +19331,7 @@ document.getElementById("toVideoBtn")?.addEventListener("click", switchToVideo);
 
 
 // ============================================================
-// MY STICKERS: make one from a photo or GIF
-// (the list is remembered on this device)
+// MY STICKERS: loaded from the phone (remembered on this device)
 // ============================================================
 const MY_STICKERS_KEY = "siteChatMyStickers";
 
@@ -19333,68 +19343,156 @@ function loadMyStickers() {
     }
 }
 
-function saveMySticker(url) {
-    const list = [url, ...loadMyStickers().filter(u => u !== url)].slice(0, 200);
-    localStorage.setItem(MY_STICKERS_KEY, JSON.stringify(list));
-    if (activeStickerPack === "mine") renderActiveStickerPack();
-}
-
 function sendPhotoSticker(url) {
     if (!activeChat) return;
     socket.emit("chat-message", { toId: activeChat.id, attachment: { kind: "sticker", url } });
     closeEmojiPanel();
 }
 
+// stickers loaded from the phone are kept in the browser's own database,
+// and are only uploaded when one is actually sent
+let phoneStickers = null; // null until read from the database
+
+function stickerDb() {
+    return new Promise((resolve, reject) => {
+        const req = indexedDB.open("siteChatStickers", 1);
+        req.onupgradeneeded = () => req.result.createObjectStore("stickers", { keyPath: "id" });
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+}
+
+async function stickerStore(mode, work) {
+    const db = await stickerDb();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction("stickers", mode);
+        const req = work(tx.objectStore("stickers"));
+        tx.oncomplete = () => { db.close(); resolve(req && req.result); };
+        tx.onerror = tx.onabort = () => { db.close(); reject(tx.error); };
+    });
+}
+
+async function loadPhoneStickers() {
+    try {
+        const list = await stickerStore("readonly", store => store.getAll());
+        list.forEach(item => { item.src = URL.createObjectURL(item.file); });
+        phoneStickers = list.sort((a, b) => b.time - a.time);
+    } catch (error) {
+        console.error("Could not read saved stickers:", error);
+        phoneStickers = [];
+    }
+    if (activeStickerPack === "mine") renderActiveStickerPack();
+}
+loadPhoneStickers();
+
+function myStickersEmpty() {
+    return phoneStickers !== null && !phoneStickers.length && !loadMyStickers().length;
+}
+
+// the phone asks the user to choose: a website cannot open WhatsApp's folder by itself
+function pickPhoneStickers() {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".webp,image/webp";
+    input.multiple = true;
+    input.addEventListener("change", async () => {
+        const known = new Set((phoneStickers || []).map(item => item.id));
+        const added = Array.from(input.files)
+            .filter(f => /\.webp$/i.test(f.name) && f.size <= 3 * 1024 * 1024)
+            .map(f => ({ id: `${f.name}-${f.size}`, file: f, time: f.lastModified }))
+            .filter(item => !known.has(item.id));
+        if (!added.length) return;
+        try {
+            await stickerStore("readwrite", store => { added.forEach(item => store.put(item)); });
+        } catch (error) {
+            showNiceAlert("Your phone couldn't save those stickers. Try choosing fewer.", { title: "Stickers" });
+            return;
+        }
+        await loadPhoneStickers();
+    });
+    input.click();
+}
+
+async function sendPhoneSticker(item) {
+    if (!activeChat) return;
+    const chat = activeChat;
+    try {
+        if (!item.url) {
+            const form = new FormData();
+            form.append("file", item.file, "sticker.webp");
+            const res = await fetch("/upload", { method: "POST", body: form });
+            const data = await res.json();
+            if (!res.ok || !data.url) throw new Error("upload failed");
+            item.url = data.url;
+        }
+        socket.emit("chat-message", { toId: chat.id, attachment: { kind: "sticker", url: item.url } });
+        closeEmojiPanel();
+    } catch (error) {
+        showNiceAlert("Couldn't send the sticker. Try again.", { title: "Sticker" });
+    }
+}
+
+function isStickerUrl(value) {
+    return /^(https?:\/\/|\/)/.test(value);
+}
+
+function makeStickerTile(src, onSend) {
+    const send = document.createElement("button");
+    send.type = "button";
+    send.className = "sticker-item";
+    send.title = "Send sticker";
+    const img = document.createElement("img");
+    img.src = src;
+    img.alt = "Sticker";
+    img.loading = "lazy";
+    img.className = "my-sticker-thumb";
+    send.appendChild(img);
+    send.addEventListener("click", onSend);
+    return send;
+}
+
 function renderMyStickers() {
-    const create = document.createElement("button");
-    create.type = "button";
-    create.className = "sticker-item sticker-create";
-    create.textContent = "+ Create";
-    create.addEventListener("click", (e) => {
-        e.stopPropagation();
-        pickStickerImage();
-    });
-    stickerGrid.appendChild(create);
-
-    const bring = document.createElement("button");
-    bring.type = "button";
-    bring.className = "sticker-item sticker-create";
-    bring.textContent = "\u2193 Import";
-    bring.addEventListener("click", (e) => {
-        e.stopPropagation();
-        importStickers();
-    });
-    stickerGrid.appendChild(bring);
-
-    loadMyStickers().forEach((url) => {
+    const addTile = (src, onSend, onRemove) => {
         const wrap = document.createElement("div");
         wrap.className = "sticker-item-wrap";
-
-        const send = document.createElement("button");
-        send.type = "button";
-        send.className = "sticker-item";
-        send.title = "Send sticker";
-        const img = document.createElement("img");
-        img.src = url;
-        img.alt = "Sticker";
-        img.className = "my-sticker-thumb";
-        send.appendChild(img);
-        send.addEventListener("click", () => sendPhotoSticker(url));
 
         const remove = document.createElement("button");
         remove.type = "button";
         remove.className = "my-sticker-remove";
         remove.title = "Remove sticker";
-        remove.textContent = "\u00d7";
+        remove.textContent = "×";
         remove.addEventListener("click", (e) => {
             e.stopPropagation();
+            onRemove();
+        });
+
+        wrap.append(makeStickerTile(src, onSend), remove);
+        stickerGrid.appendChild(wrap);
+    };
+
+    (phoneStickers || []).forEach((item) => {
+        addTile(item.src, () => sendPhoneSticker(item), async () => {
+            await stickerStore("readwrite", store => store.delete(item.id));
+            URL.revokeObjectURL(item.src);
+            phoneStickers = phoneStickers.filter(other => other !== item);
+            renderActiveStickerPack();
+        });
+    });
+
+    // stickers saved before this change
+    loadMyStickers().forEach((url) => {
+        addTile(url, () => sendPhotoSticker(url), () => {
             localStorage.setItem(MY_STICKERS_KEY, JSON.stringify(loadMyStickers().filter(u => u !== url)));
             renderActiveStickerPack();
         });
-
-        wrap.append(send, remove);
-        stickerGrid.appendChild(wrap);
     });
+
+    if (myStickersEmpty()) {
+        const hint = document.createElement("div");
+        hint.className = "emoji-empty-hint";
+        hint.textContent = "Tap ➕ My stickers, then select your WhatsApp stickers.";
+        stickerGrid.appendChild(hint);
+    }
 }
 
 // a photo sticker inside the chat, with a button to keep a copy
@@ -19405,149 +19503,6 @@ function buildPhotoSticker(url) {
     img.src = url;
     img.alt = "Sticker";
     img.className = "photo-sticker";
-    const keep = document.createElement("button");
-    keep.type = "button";
-    keep.className = "photo-sticker-save";
-    keep.title = "Save to My stickers";
-    keep.textContent = "\u2606";
-    keep.addEventListener("click", (e) => {
-        e.stopPropagation();
-        saveMySticker(url);
-        keep.textContent = "\u2605";
-    });
-    wrap.append(img, keep);
+    wrap.append(img, makeStickerFavButton(url));
     return wrap;
-}
-
-function pickStickerImage() {
-    const input = document.createElement("input");
-    input.type = "file";
-    input.accept = "image/*";
-    input.addEventListener("change", () => {
-        if (input.files[0]) openStickerMaker(input.files[0]);
-    });
-    input.click();
-}
-
-async function uploadSticker(blob, filename) {
-    const form = new FormData();
-    form.append("file", blob, filename);
-    const res = await fetch("/upload", { method: "POST", body: form });
-    const data = await res.json();
-    if (!res.ok || !data.url) throw new Error("upload failed");
-    saveMySticker(data.url);
-    sendPhotoSticker(data.url);
-}
-
-function openStickerMaker(file) {
-    const isGif = file.type === "image/gif";
-    if (isGif && file.size > 3 * 1024 * 1024) {
-        showNiceAlert("Choose a GIF smaller than 3 MB.", { title: "Sticker" });
-        return;
-    }
-
-    const image = new Image();
-    const source = URL.createObjectURL(file);
-
-    image.onerror = () => showNiceAlert("That picture couldn't be opened.", { title: "Sticker" });
-    image.onload = () => {
-        const overlay = document.createElement("div");
-        overlay.className = "forgot-modal-overlay";
-        overlay.style.zIndex = "99999";
-        overlay.innerHTML = `
-            <div class="forgot-modal">
-                <h2>New sticker</h2>
-                <canvas class="sticker-canvas" width="512" height="512"></canvas>
-                <input class="sticker-caption" type="text" maxlength="24" placeholder="Add words (optional)">
-                <button class="forgot-modal-submit sticker-send">Save and send</button>
-                <button class="modal-secondary-btn sticker-cancel">Cancel</button>
-            </div>`;
-        document.body.appendChild(overlay);
-        overlay.addEventListener("click", e => e.stopPropagation());
-
-        const canvas = overlay.querySelector("canvas");
-        const caption = overlay.querySelector(".sticker-caption");
-        const ctx = canvas.getContext("2d");
-        // GIFs are sent as they are, so they keep moving
-        if (isGif) caption.style.display = "none";
-
-        const draw = () => {
-            ctx.clearRect(0, 0, 512, 512);
-            const side = Math.min(image.width, image.height); // centre square crop
-            ctx.save();
-            ctx.beginPath();
-            if (ctx.roundRect) ctx.roundRect(0, 0, 512, 512, 72);
-            else ctx.rect(0, 0, 512, 512);
-            ctx.clip();
-            ctx.drawImage(image, (image.width - side) / 2, (image.height - side) / 2, side, side, 0, 0, 512, 512);
-            ctx.restore();
-            if (caption.value && !isGif) {
-                ctx.font = "bold 58px sans-serif";
-                ctx.textAlign = "center";
-                ctx.lineWidth = 12;
-                ctx.lineJoin = "round";
-                ctx.strokeStyle = "#000";
-                ctx.fillStyle = "#fff";
-                ctx.strokeText(caption.value, 256, 470, 480);
-                ctx.fillText(caption.value, 256, 470, 480);
-            }
-        };
-        draw();
-        caption.addEventListener("input", draw);
-
-        const close = () => {
-            overlay.remove();
-            URL.revokeObjectURL(source);
-        };
-        overlay.querySelector(".sticker-cancel").addEventListener("click", close);
-
-        const sendBtn = overlay.querySelector(".sticker-send");
-        sendBtn.addEventListener("click", async () => {
-            sendBtn.disabled = true;
-            try {
-                if (isGif) {
-                    await uploadSticker(file, "sticker.gif");
-                } else {
-                    const blob = await new Promise(done => canvas.toBlob(done, "image/webp", 0.9));
-                    await uploadSticker(blob, blob.type === "image/webp" ? "sticker.webp" : "sticker.png");
-                }
-                close();
-            } catch (error) {
-                sendBtn.disabled = false;
-                showNiceAlert("Couldn't upload the sticker. Try again.", { title: "Sticker" });
-            }
-        });
-    };
-    image.src = source;
-}
-
-// bring in sticker files saved from WhatsApp or other apps (kept as they are)
-function importStickers() {
-    const input = document.createElement("input");
-    input.type = "file";
-    input.accept = "image/webp,image/png,image/gif,image/jpeg,.webp";
-    input.multiple = true;
-    input.addEventListener("change", async () => {
-        const files = Array.from(input.files).slice(0, 30);
-        let added = 0;
-
-        for (const file of files) {
-            const type = (file.name.split(".").pop() || "").toLowerCase();
-            if (!["webp", "png", "gif", "jpg", "jpeg"].includes(type) || file.size > 3 * 1024 * 1024) continue;
-            try {
-                const form = new FormData();
-                form.append("file", file);
-                const res = await fetch("/upload", { method: "POST", body: form });
-                const data = await res.json();
-                if (!res.ok || !data.url) continue;
-                saveMySticker(data.url);
-                added++;
-            } catch (error) {
-                console.error("Sticker import failed:", error);
-            }
-        }
-
-        showNiceAlert(`Imported ${added} of ${input.files.length} stickers (30 at a time, under 3 MB each).`, { title: "Stickers" });
-    });
-    input.click();
 }
