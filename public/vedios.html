@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Latest campus videos for Kenyan students - HELB, KUCCPS, scholarships and jobs. Videos stay for 24 hours.">
+    <title>Latest Campus Videos - HigherSpace Connect</title>
+
+    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" crossorigin="anonymous" referrerpolicy="no-referrer">
+    <link rel="manifest" href="/manifest.json">
+    <meta name="theme-color" content="#0b7d5b">
+</head>
+
+<body>
+
+<header>
+
+    <div class="logo">
+        <i class="fa-solid fa-graduation-cap"></i> HigherSpace Connect
+    </div>
+
+    <div class="nav-more">
+        <button class="nav-more-btn" onclick="toggleMoreMenu(event)" aria-label="Menu">
+            <i class="fa-solid fa-bars"></i>
+        </button>
+
+        <div class="nav-more-dropdown" id="navMoreDropdown">
+            <a href="index.html">Home</a>
+            <a href="category.html?type=helb">HELB</a>
+            <a href="category.html?type=kuccps">KUCCPS</a>
+            <a href="category.html?type=jobs">Jobs</a>
+            <a href="category.html?type=scholarships">Scholarships</a>
+            <a href="category.html?type=rumours">University Rumours</a>
+            <a href="category.html?type=university-alerts">University Alerts</a>
+            <a href="videos.html">Latest Campus Videos</a>
+        </div>
+    </div>
+
+</header>
+
+<script>
+function toggleMoreMenu(e) {
+    e.stopPropagation();
+    document.getElementById("navMoreDropdown").classList.toggle("open");
+}
+document.addEventListener("click", function () {
+    var d = document.getElementById("navMoreDropdown");
+    if (d) d.classList.remove("open");
+});
+</script>
+
+<section class="information-section">
+
+    <h2 class="section-title">🎥 Latest Campus Videos</h2>
+
+    <p>Fresh videos for Kenyan students. Each video is removed 24 hours after it was posted.</p>
+
+    <div class="course-chips" id="videoTopics">
+        <button type="button" class="course-chip" data-topic="all">All</button>
+        <button type="button" class="course-chip" data-topic="helb">HELB</button>
+        <button type="button" class="course-chip" data-topic="kuccps">KUCCPS</button>
+        <button type="button" class="course-chip" data-topic="scholarships">Scholarships</button>
+        <button type="button" class="course-chip" data-topic="jobs">Jobs</button>
+        <button type="button" class="course-chip" data-topic="university-alerts">University Alerts</button>
+    </div>
+
+    <div id="videosPage"></div>
+
+    <p style="margin-top:20px;">
+        <button type="button" class="back-btn" onclick="location.href='index.html'">&larr; Back to home</button>
+    </p>
+
+</section>
+
+<footer>
+    <div class="footer-content">
+        <div>
+            <h3><i class="fa-solid fa-graduation-cap"></i> HigherSpace Connect</h3>
+            <p>Helping Kenyan university students find useful information and opportunities.</p>
+        </div>
+    </div>
+    <div class="footer-bottom">
+        <p>&copy; 2026 HigherSpace Connect. All rights reserved.</p>
+    </div>
+</footer>
+
+<script src="university-videos.js"></script>
+<script>
+(function () {
+    var page = document.getElementById("videosPage");
+    var chips = document.querySelectorAll("#videoTopics .course-chip");
+
+    function show(topic) {
+        chips.forEach(function (c) {
+            c.style.outline = c.dataset.topic === topic ? "2px solid #0b7d5b" : "none";
+        });
+
+        page.innerHTML = "";
+
+        if (typeof window.mountCampusVideos !== "function") {
+            page.innerHTML = "<p>Videos could not be loaded right now. Please try again shortly.</p>";
+            return;
+        }
+
+        var holder = document.createElement("div");
+        page.appendChild(holder);
+
+        window.mountCampusVideos(holder, { topic: topic, title: "" });
+
+        try { history.replaceState(null, "", topic === "all" ? "videos.html" : "videos.html#" + topic); } catch (e) {}
+    }
+
+    chips.forEach(function (c) {
+        c.addEventListener("click", function () { show(c.dataset.topic); });
+    });
+
+    var start = (location.hash || "").replace("#", "");
+    var valid = Array.prototype.some.call(chips, function (c) { return c.dataset.topic === start; });
+
+    show(valid ? start : "all");
+})();
+</script>
+
+</body>
+</html>
