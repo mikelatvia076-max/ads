@@ -2517,31 +2517,44 @@ app.get(
 
 /*
 =========================================================
-UNIVERSITY VIDEOS (YouTube Data API, TV stations only)
+UNIVERSITY VIDEOS (YouTube Data API v3)  -  UPGRADED
 =========================================================
 
 Feeds GET /api/university-videos (read by university-videos.js).
 
-Everything comes from the YOUTUBE DATA API v3 (YOUTUBE_API_KEY in
-.env). Nothing else - no other social media, no scraping, no RSS,
-no hard-coded video or channel ids.
+RULES
+  * Every video lives for exactly VIDEO_MAX_AGE_HOURS (default 24)
+    after it was POSTED on YouTube. After that it is removed:
+      - on every request (never served once expired),
+      - by a purge job every 10 minutes (memory + disk),
+      - and again when the file is loaded after a restart.
+  * Only public, embeddable videos are kept.
 
-How it works:
-  1. YOUTUBE_STATIONS (.env, comma separated TV station NAMES) is
-     looked up with the API (search + channels) to find each
-     station's official channel. Ids are found by the API and cached.
-  2. Every hour the API's playlistItems endpoint is read for each
-     station's latest uploads (1 quota unit per station), keeping
-     only videos posted in the last 24 hours that can be embedded.
-  3. Each category (HELB, KUCCPS, Jobs...) shows the station videos
-     that match its topic.
-  4. A video disappears 24 hours after it was posted, and newer ones
-     take its place at the next refresh.
+WHERE VIDEOS COME FROM
+  1. TV STATIONS (YOUTUBE_STATIONS)  - latest uploads of each
+     station, read hourly (about 1 quota unit per station).
+  2. TOPIC SEARCH - for HELB, KUCCPS, Scholarships, Jobs and the
+     other categories, YouTube is searched for videos posted in the
+     last 24h by ANY Kenyan channel. This is what fills the HELB /
+     KUCCPS / Scholarship pages, because TV stations alone rarely
+     post about them. Each topic is searched at most once per
+     TOPIC_SEARCH_CACHE_MINUTES (search costs 100 units).
 
-.env:
+QUOTA SAFETY
+  * Station -> channel lookups (100 units each) are saved to disk, so
+    a restart no longer re-spends them.
+  * Videos are saved to disk, so a restart or a quota error still
+    shows the videos that are not yet expired.
+  * On a quota / key error the server backs off and keeps serving
+    the saved, unexpired videos.
+
+.env
   YOUTUBE_API_KEY=your key
   YOUTUBE_STATIONS=Citizen TV Kenya,NTV Kenya,KTN News Kenya,K24 TV,TV47 Kenya,KBC Channel 1
-  VIDEO_MAX_AGE_HOURS=24        (optional)
+  VIDEO_MAX_AGE_HOURS=24                (optional)
+  TOPIC_SEARCH_CACHE_MINUTES=180        (optional)
+
+Diagnostics:  GET /api/university-videos/status
 =========================================================
 */
 
@@ -2557,15 +2570,14 @@ const YOUTUBE_STATIONS =
         .map(item => item.trim())
         .filter(Boolean);
 
-// Videos older than this are dropped (default 24 hours).
+// A video disappears this long after it was posted.
 const VIDEO_MAX_AGE_HOURS =
     Number(process.env.VIDEO_MAX_AGE_HOURS || 24);
 
 const VIDEO_MAX_AGE_MS =
     VIDEO_MAX_AGE_HOURS * 3600000;
 
-// How often the stations' uploads are re-read from the API.
-// (Cheap: about 1 quota unit per station per refresh.)
+// Station uploads are re-read this often (about 1 unit per station).
 const UNIVERSITY_VIDEOS_CACHE_MS =
     60 * 60 * 1000;
 
@@ -2573,10 +2585,22 @@ const UNIVERSITY_VIDEOS_CACHE_MS =
 const UNIVERSITY_VIDEOS_EMPTY_RETRY_MS =
     10 * 60 * 1000;
 
+// Topic searches cost 100 units each, so they are cached longer.
+const TOPIC_SEARCH_CACHE_MS =
+    Number(process.env.TOPIC_SEARCH_CACHE_MINUTES || 180) * 60 * 1000;
+
+// How often expired videos are swept out of memory and disk.
+const VIDEO_PURGE_INTERVAL_MS =
+    10 * 60 * 1000;
+
+// After a quota / key error, wait this long before calling YouTube again.
+const YOUTUBE_BACKOFF_MS =
+    60 * 60 * 1000;
+
 const VIDEO_RELEVANCE =
     /universit|varsit|campus|lecturer|uasu|student|helb|kuccps|tvet|bursar|scholarship|kcse|\bcue\b/i;
 
-// What each category page looks for in station video titles/descriptions.
+// What each category page looks for in video titles/descriptions.
 // The names are the same slugs used in category.html?type=...
 const VIDEO_TOPIC_REGEX = {
     all: VIDEO_RELEVANCE,
@@ -2592,11 +2616,46 @@ const VIDEO_TOPIC_REGEX = {
     courses: /course|degree|diploma|programme|program|career|student/i
 };
 
-const universityVideosCache = new Map();
-const universityVideosInFlight = new Map();
-const MAX_VIDEO_CACHE_ENTRIES = 80;
+// What YouTube is searched for, per category (posted in the last 24h).
+const VIDEO_TOPIC_SEARCH = {
+    all: "Kenya university students news",
+    helb: "HELB",
+    kuccps: "KUCCPS",
+    jobs: "Kenya jobs graduates vacancies",
+    scholarships: "scholarships Kenyan students",
+    rumours: "Kenya university news students",
+    "university-alerts": "Kenya university news students",
+    internships: "internship Kenya students",
+    attachments: "industrial attachment Kenya students",
+    competitions: "student competition Kenya",
+    courses: "Kenya university courses KUCCPS"
+};
 
+const videoCacheFile =
+    path.join(dataFolder, "youtube-videos.json");
+
+// ---- state -------------------------------------------------------
+
+// station name -> { id, name, uploads }          (saved to disk)
 const youtubeStationCache = new Map();
+
+// station name -> { videos: [], updatedAt }      (saved to disk)
+const stationUploads = new Map();
+
+// topic -> { videos: [], updatedAt }             (saved to disk)
+const topicSearchResults = new Map();
+
+const stationInFlight = new Map();
+const topicInFlight = new Map();
+
+let stationRefreshedAt = 0;
+let stationRefreshPromise = null;
+
+let youtubeBlockedUntil = 0;
+let youtubeLastError = "";
+let videoCacheDirty = false;
+
+// ---- helpers -----------------------------------------------------
 
 function decodeVideoText(text) {
 
@@ -2635,7 +2694,120 @@ function videoExpiresAt(video) {
     ).toISOString();
 }
 
+function freshOnly(videos) {
+
+    return (videos || []).filter(isFreshVideo);
+}
+
+// ---- disk cache --------------------------------------------------
+
+function loadVideoCacheFromDisk() {
+
+    try {
+
+        if (!fs.existsSync(videoCacheFile)) return;
+
+        const saved =
+            JSON.parse(fs.readFileSync(videoCacheFile, "utf8"));
+
+        for (const [name, station] of Object.entries(saved.stations || {})) {
+
+            if (station?.id && station?.uploads) {
+                youtubeStationCache.set(name, station);
+            }
+        }
+
+        for (const [name, entry] of Object.entries(saved.uploads || {})) {
+
+            stationUploads.set(name, {
+                videos: freshOnly(entry.videos),
+                updatedAt: Number(entry.updatedAt) || 0
+            });
+        }
+
+        for (const [topic, entry] of Object.entries(saved.topics || {})) {
+
+            topicSearchResults.set(topic, {
+                videos: freshOnly(entry.videos),
+                updatedAt: Number(entry.updatedAt) || 0
+            });
+        }
+
+        console.log(
+            `Videos: restored ${youtubeStationCache.size} station(s) and saved videos from disk (expired ones dropped).`
+        );
+
+    } catch (error) {
+
+        console.error("Videos: could not read saved video cache:", error.message);
+    }
+}
+
+function saveVideoCacheToDisk() {
+
+    if (!videoCacheDirty) return;
+
+    try {
+
+        fs.mkdirSync(dataFolder, { recursive: true });
+
+        const payload = {
+            savedAt: new Date().toISOString(),
+            stations: Object.fromEntries(youtubeStationCache),
+            uploads: Object.fromEntries(stationUploads),
+            topics: Object.fromEntries(topicSearchResults)
+        };
+
+        const temp = `${videoCacheFile}.tmp`;
+
+        fs.writeFileSync(temp, JSON.stringify(payload));
+        fs.renameSync(temp, videoCacheFile);
+
+        videoCacheDirty = false;
+
+    } catch (error) {
+
+        console.error("Videos: could not save video cache:", error.message);
+    }
+}
+
+// Removes every expired video from memory and disk.
+function purgeExpiredVideos() {
+
+    let removed = 0;
+
+    const sweep = entry => {
+
+        const before = entry.videos.length;
+
+        entry.videos = freshOnly(entry.videos);
+
+        removed += before - entry.videos.length;
+    };
+
+    stationUploads.forEach(sweep);
+    topicSearchResults.forEach(sweep);
+
+    if (removed) {
+
+        videoCacheDirty = true;
+
+        console.log(`Videos: removed ${removed} expired video(s).`);
+    }
+
+    saveVideoCacheToDisk();
+}
+
+// ---- YouTube API -------------------------------------------------
+
 async function youtubeApi(endpoint, params) {
+
+    if (Date.now() < youtubeBlockedUntil) {
+
+        throw new Error(
+            `YouTube API paused until ${new Date(youtubeBlockedUntil).toISOString()} (${youtubeLastError})`
+        );
+    }
 
     const url =
         new URL(`https://www.googleapis.com/youtube/v3/${endpoint}`);
@@ -2658,19 +2830,35 @@ async function youtubeApi(endpoint, params) {
 
     if (!response.ok) {
 
-        throw new Error(
+        const reason =
+            data?.error?.errors?.[0]?.reason || "";
+
+        const message =
             data?.error?.message ||
-            `YouTube API status ${response.status}`
-        );
+            `YouTube API status ${response.status}`;
+
+        // Quota used up, or the key is wrong/blocked: stop hammering
+        // the API and keep serving what is already saved.
+        if (
+            response.status === 403 ||
+            response.status === 400 && /key/i.test(message)
+        ) {
+
+            youtubeBlockedUntil = Date.now() + YOUTUBE_BACKOFF_MS;
+            youtubeLastError = `${reason || response.status}: ${message}`.slice(0, 200);
+
+            console.error(`YouTube API blocked for 1h -> ${youtubeLastError}`);
+        }
+
+        throw new Error(message);
     }
 
     return data;
 }
 
 /*
-Finds a station's official channel with the API: searches channels
-by name, then picks the matching one with the most subscribers.
-Cached for the life of the server.
+Finds a station's official channel with the API (100 units), then
+remembers it on disk so it is never looked up twice.
 */
 async function resolveStationChannel(name) {
 
@@ -2731,10 +2919,41 @@ async function resolveStationChannel(name) {
     };
 
     youtubeStationCache.set(name, station);
+    videoCacheDirty = true;
 
     console.log(`YouTube station "${name}" -> ${station.name} (${station.id})`);
 
     return station;
+}
+
+// Keeps only videos that are public and allowed to be embedded.
+async function keepPlayable(videos) {
+
+    const result = [];
+
+    for (let i = 0; i < videos.length; i += 50) {
+
+        const batch = videos.slice(i, i + 50);
+
+        const status =
+            await youtubeApi("videos", {
+                part: "status",
+                id: batch.map(video => video.id).join(",")
+            });
+
+        const playable = new Set(
+            (status.items || [])
+                .filter(item =>
+                    item.status?.embeddable &&
+                    item.status?.privacyStatus === "public"
+                )
+                .map(item => item.id)
+        );
+
+        result.push(...batch.filter(video => playable.has(video.id)));
+    }
+
+    return result;
 }
 
 // Latest uploads of one station from the last 24h, embeddable only.
@@ -2787,83 +3006,192 @@ async function fetchStationUploads(stationName) {
 
     if (!fresh.length) return [];
 
-    // Keep only videos that are public and allowed to be embedded.
-    const status =
-        await youtubeApi("videos", {
-            part: "status",
-            id: fresh.map(video => video.id).join(",")
-        });
-
-    const playable = new Set(
-        (status.items || [])
-            .filter(item =>
-                item.status?.embeddable &&
-                item.status?.privacyStatus === "public"
-            )
-            .map(item => item.id)
-    );
-
-    return fresh.filter(video => playable.has(video.id));
+    return keepPlayable(fresh);
 }
 
-// Station uploads are the same for every topic: read them once per
-// cache window and filter per topic.
-let stationVideosCache = { videos: [], updatedAt: 0 };
-let stationVideosInFlight = null;
-
-async function fetchAllStationVideos() {
+/*
+Refreshes every station once per cache window. One failing station
+never wipes the others, and a failing station keeps its previous
+(not yet expired) videos.
+*/
+async function refreshStationVideos() {
 
     if (
-        stationVideosCache.updatedAt &&
-        Date.now() - stationVideosCache.updatedAt < UNIVERSITY_VIDEOS_CACHE_MS
+        stationRefreshedAt &&
+        Date.now() - stationRefreshedAt < UNIVERSITY_VIDEOS_CACHE_MS
     ) {
 
-        return stationVideosCache.videos;
+        return;
     }
 
-    if (stationVideosInFlight) return stationVideosInFlight;
+    if (stationRefreshPromise) return stationRefreshPromise;
 
-    stationVideosInFlight = (async () => {
+    stationRefreshPromise = (async () => {
 
         const settled =
             await Promise.allSettled(
                 YOUTUBE_STATIONS.map(fetchStationUploads)
             );
 
-        const found = [];
+        let total = 0;
+        let failures = 0;
 
         settled.forEach((result, index) => {
 
+            const name = YOUTUBE_STATIONS[index];
+
             if (result.status === "fulfilled") {
 
-                found.push(...result.value);
+                stationUploads.set(name, {
+                    videos: result.value,
+                    updatedAt: Date.now()
+                });
+
+                total += result.value.length;
 
             } else {
 
+                failures++;
+
                 console.error(
-                    `YouTube station skipped (${YOUTUBE_STATIONS[index]}):`,
+                    `YouTube station skipped (${name}):`,
                     result.reason?.message
                 );
             }
         });
 
-        stationVideosCache = {
-            videos: found,
-            // Failed/empty reads are retried sooner.
-            updatedAt:
-                found.length
-                    ? Date.now()
-                    : Date.now() - UNIVERSITY_VIDEOS_CACHE_MS + UNIVERSITY_VIDEOS_EMPTY_RETRY_MS
-        };
+        videoCacheDirty = true;
+        saveVideoCacheToDisk();
 
-        return found;
+        // Failed / empty reads are retried sooner.
+        stationRefreshedAt =
+            failures === YOUTUBE_STATIONS.length || total === 0
+                ? Date.now() - UNIVERSITY_VIDEOS_CACHE_MS + UNIVERSITY_VIDEOS_EMPTY_RETRY_MS
+                : Date.now();
 
-    })().finally(() => { stationVideosInFlight = null; });
+    })().finally(() => { stationRefreshPromise = null; });
 
-    return stationVideosInFlight;
+    return stationRefreshPromise;
 }
 
-async function refreshUniversityVideos(topic, extra) {
+/*
+Searches YouTube for videos on a topic posted in the last 24 hours
+by ANY channel. This is what fills HELB / KUCCPS / Scholarships.
+*/
+async function searchTopicVideos(topic) {
+
+    const query = VIDEO_TOPIC_SEARCH[topic];
+
+    if (!query) return [];
+
+    const cached = topicSearchResults.get(topic);
+
+    if (cached && Date.now() - cached.updatedAt < TOPIC_SEARCH_CACHE_MS) {
+
+        return freshOnly(cached.videos);
+    }
+
+    if (topicInFlight.has(topic)) return topicInFlight.get(topic);
+
+    const job = (async () => {
+
+        try {
+
+            const data =
+                await youtubeApi("search", {
+                    part: "snippet",
+                    type: "video",
+                    q: query,
+                    regionCode: "KE",
+                    relevanceLanguage: "en",
+                    videoEmbeddable: "true",
+                    order: "date",
+                    maxResults: 25,
+                    publishedAfter:
+                        new Date(Date.now() - VIDEO_MAX_AGE_MS).toISOString()
+                });
+
+            const found =
+                (data.items || [])
+                    .filter(item => isYoutubeVideoId(item?.id?.videoId))
+                    .map(item => {
+
+                        const id = item.id.videoId;
+
+                        return {
+                            id,
+                            platform: "youtube",
+                            station: {
+                                id: item.snippet?.channelId || "",
+                                name: decodeVideoText(item.snippet?.channelTitle)
+                            },
+                            title: decodeVideoText(item.snippet?.title),
+                            channel: decodeVideoText(item.snippet?.channelTitle),
+                            published: item.snippet?.publishedAt || "",
+                            url: `https://www.youtube.com/watch?v=${id}`,
+                            thumbnail:
+                                item.snippet?.thumbnails?.high?.url ||
+                                item.snippet?.thumbnails?.medium?.url ||
+                                `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+                            text:
+                                `${item.snippet?.title || ""} ${item.snippet?.description || ""}`
+                        };
+                    })
+                    .filter(video => video.title && isFreshVideo(video));
+
+            const videos =
+                found.length ? await keepPlayable(found) : [];
+
+            topicSearchResults.set(topic, {
+                videos,
+                updatedAt: Date.now()
+            });
+
+            videoCacheDirty = true;
+            saveVideoCacheToDisk();
+
+            return videos;
+
+        } catch (error) {
+
+            console.error(`Topic video search failed (${topic}):`, error.message);
+
+            // Keep what we had; try again in 10 minutes, not at once.
+            const old = cached?.videos || [];
+
+            topicSearchResults.set(topic, {
+                videos: freshOnly(old),
+                updatedAt: Date.now() - TOPIC_SEARCH_CACHE_MS + UNIVERSITY_VIDEOS_EMPTY_RETRY_MS
+            });
+
+            return freshOnly(old);
+
+        } finally {
+
+            topicInFlight.delete(topic);
+        }
+    })();
+
+    topicInFlight.set(topic, job);
+
+    return job;
+}
+
+// ---- building the answer ----------------------------------------
+
+function allStationVideos() {
+
+    const all = [];
+
+    stationUploads.forEach(entry => all.push(...freshOnly(entry.videos)));
+
+    return all;
+}
+
+async function loadUniversityVideos(topic = "all", extra = "") {
+
+    const safeTopic =
+        VIDEO_TOPIC_REGEX[topic] ? topic : "all";
 
     if (!YOUTUBE_API_KEY) {
 
@@ -2871,19 +3199,46 @@ async function refreshUniversityVideos(topic, extra) {
             "University videos: YOUTUBE_API_KEY is not set in .env, so no videos can load."
         );
 
-        return { videos: [], source: "missing-youtube-api-key" };
+        return { videos: [], source: "missing-youtube-api-key", updatedAt: Date.now() };
+    }
+
+    try {
+
+        await refreshStationVideos();
+
+    } catch (error) {
+
+        console.error("University videos refresh failed:", error.message);
     }
 
     const regex =
-        VIDEO_TOPIC_REGEX[topic] || VIDEO_TOPIC_REGEX.all;
+        VIDEO_TOPIC_REGEX[safeTopic];
 
-    const all =
-        await fetchAllStationVideos();
+    let pool =
+        allStationVideos();
+
+    // Topic search adds videos from any Kenyan channel. A free-text
+    // keyword (extra) only filters what is already collected.
+    if (!extra) {
+
+        try {
+
+            pool = pool.concat(await searchTopicVideos(safeTopic));
+
+        } catch (error) {
+
+            console.error("Topic video search error:", error.message);
+        }
+
+    } else {
+
+        topicSearchResults.forEach(entry => pool.push(...freshOnly(entry.videos)));
+    }
 
     const wanted =
         extra
-            ? all.filter(video => video.text.toLowerCase().includes(extra.toLowerCase()))
-            : all.filter(video => regex.test(video.text));
+            ? pool.filter(video => video.text.toLowerCase().includes(extra.toLowerCase()))
+            : pool.filter(video => regex.test(video.text));
 
     const seen = new Set();
 
@@ -2907,85 +3262,17 @@ async function refreshUniversityVideos(topic, extra) {
             .slice(0, 60);
 
     console.log(
-        `Videos [${topic}${extra ? ` / ${extra}` : ""}]: ${videos.length} from TV stations in last ${VIDEO_MAX_AGE_HOURS}h.`
+        `Videos [${safeTopic}${extra ? ` / ${extra}` : ""}]: ${videos.length} posted in last ${VIDEO_MAX_AGE_HOURS}h.`
     );
 
-    return { videos, source: "youtube-api" };
-}
-
-async function loadUniversityVideos(topic = "all", extra = "") {
-
-    const key = `${VIDEO_TOPIC_REGEX[topic] ? topic : "all"}|${extra.toLowerCase()}`;
-
-    const cached = universityVideosCache.get(key);
-
-    if (
-        cached &&
-        Date.now() - cached.updatedAt < cached.retryAfterMs
-    ) {
-
-        return cached;
-    }
-
-    if (universityVideosInFlight.has(key)) {
-
-        return universityVideosInFlight.get(key);
-    }
-
-    const job =
-        refreshUniversityVideos(
-            VIDEO_TOPIC_REGEX[topic] ? topic : "all",
-            extra
-        )
-            .then(({ videos, source }) => {
-
-                const entry = {
-                    videos,
-                    source,
-                    updatedAt: Date.now(),
-                    retryAfterMs:
-                        videos.length
-                            ? UNIVERSITY_VIDEOS_CACHE_MS
-                            : UNIVERSITY_VIDEOS_EMPTY_RETRY_MS
-                };
-
-                if (universityVideosCache.size >= MAX_VIDEO_CACHE_ENTRIES) {
-
-                    universityVideosCache.delete(
-                        universityVideosCache.keys().next().value
-                    );
-                }
-
-                universityVideosCache.set(key, entry);
-
-                return entry;
-            })
-            .catch(error => {
-
-                console.error(
-                    "University videos refresh failed:",
-                    error.message
-                );
-
-                const entry = {
-                    videos: cached?.videos || [],
-                    source: cached?.source || "",
-                    updatedAt: Date.now(),
-                    retryAfterMs: UNIVERSITY_VIDEOS_EMPTY_RETRY_MS
-                };
-
-                universityVideosCache.set(key, entry);
-
-                return entry;
-            })
-            .finally(() => {
-
-                universityVideosInFlight.delete(key);
-            });
-
-    universityVideosInFlight.set(key, job);
-
-    return job;
+    return {
+        videos,
+        source:
+            youtubeBlockedUntil > Date.now()
+                ? "youtube-api-paused"
+                : "youtube-api",
+        updatedAt: Date.now()
+    };
 }
 
 /*
@@ -2994,10 +3281,11 @@ GET /api/university-videos
            internships|attachments|competitions|courses|all
     &q=optional extra keyword (e.g. a course name)
     &limit=1..60
-Only TV-station YouTube videos from the last VIDEO_MAX_AGE_HOURS hours.
+Only videos posted in the last VIDEO_MAX_AGE_HOURS hours.
 */
 app.get(
     "/api/university-videos",
+
     async (req, res) => {
 
         try {
@@ -3035,6 +3323,8 @@ app.get(
                         expiresAt: videoExpiresAt(video)
                     }));
 
+            res.set("Cache-Control", "no-store");
+
             res.json({
                 success: true,
                 topic,
@@ -3058,9 +3348,55 @@ app.get(
     }
 );
 
+// Quick health check for debugging (no secrets).
+app.get(
+    "/api/university-videos/status",
+
+    (req, res) => {
+
+        const perTopic = {};
+
+        topicSearchResults.forEach((entry, topic) => {
+            perTopic[topic] = freshOnly(entry.videos).length;
+        });
+
+        const perStation = {};
+
+        YOUTUBE_STATIONS.forEach(name => {
+            perStation[name] = {
+                resolved: youtubeStationCache.has(name),
+                freshVideos: freshOnly(stationUploads.get(name)?.videos).length
+            };
+        });
+
+        res.json({
+            apiKeySet: Boolean(YOUTUBE_API_KEY),
+            maxAgeHours: VIDEO_MAX_AGE_HOURS,
+            paused: youtubeBlockedUntil > Date.now(),
+            pausedUntil:
+                youtubeBlockedUntil > Date.now()
+                    ? new Date(youtubeBlockedUntil).toISOString()
+                    : null,
+            lastError: youtubeLastError || null,
+            stations: perStation,
+            topics: perTopic
+        });
+    }
+);
+
+loadVideoCacheFromDisk();
+
+// Sweep expired videos out of memory and disk every 10 minutes.
+setInterval(purgeExpiredVideos, VIDEO_PURGE_INTERVAL_MS).unref?.();
+
 // Warm the cache at startup so the first visitor already sees videos.
 setTimeout(
-    () => { loadUniversityVideos("all"); },
+    () => {
+        ["all", "helb", "kuccps", "scholarships"].reduce(
+            (chain, topic) => chain.then(() => loadUniversityVideos(topic)).catch(() => {}),
+            Promise.resolve()
+        );
+    },
     5000
 );
 

@@ -15,6 +15,18 @@
     >
 
     <title>HigherSpace Connect</title>
+    <!-- Loading page shows only on the FIRST entry of a visit (opening the
+         site / logging in). Returning to home from other pages skips it. -->
+    <script>
+        try {
+            if (sessionStorage.getItem("hscLoaderSeen") === "1") {
+                document.documentElement.classList.add("kch-seen");
+            }
+        } catch (e) {}
+    </script>
+    <style>
+        html.kch-seen #kchLoader { display: none !important; }
+    </style>
     <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-1573899062811104"
      crossorigin="anonymous"></script>
 
@@ -533,6 +545,19 @@ body.hsc-banner-open {
 
 <script>
 (function () {
+
+    /* Already shown once this visit: never show it again
+       (e.g. when returning to the homepage from another page). */
+    var alreadySeen = document.documentElement.classList.contains("kch-seen");
+
+    try { sessionStorage.setItem("hscLoaderSeen", "1"); } catch (e) {}
+
+    /* Back/forward button restoring the page from the browser cache */
+    window.addEventListener("pageshow", function (event) {
+        if (event.persisted) {
+            document.documentElement.classList.add("kch-seen");
+        }
+    });
 
     function hideKCHLoader() {
 
