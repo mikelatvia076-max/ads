@@ -19393,7 +19393,8 @@ function myStickersEmpty() {
 function pickPhoneStickers() {
     const input = document.createElement("input");
     input.type = "file";
-    input.accept = ".webp,image/webp";
+    // a non-picture type in the list makes Android open Files, not the photo gallery
+    input.accept = "image/webp,application/pdf";
     input.multiple = true;
     input.addEventListener("change", async () => {
         const known = new Set((phoneStickers || []).map(item => item.id));
