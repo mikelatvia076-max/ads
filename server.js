@@ -129,11 +129,29 @@ const publicFolder =
         "public"
     );
 
+// Set DATA_DIR to a folder that survives deploys (on Render: the mount
+// path of a persistent Disk) to keep accounts, chats and uploads.
+const persistentDir =
+    (process.env.DATA_DIR || "").trim();
+
 const dataFolder =
     path.join(
         __dirname,
         "data"
     );
+
+// account files, and chat stores and uploads
+const userDataFolder =
+    persistentDir || dataFolder;
+
+const storeFolder =
+    persistentDir || os.tmpdir();
+
+if (persistentDir) {
+    fs.mkdirSync(persistentDir, { recursive: true });
+} else {
+    console.warn("DATA_DIR is not set: accounts, chats and uploads will be lost on redeploy.");
+}
 
 const articlesFile =
     path.join(
@@ -150,7 +168,7 @@ const articlesFile =
 // Vercel Blob, S3, or Cloudinary instead.
 const chatUploadsFolder =
     path.join(
-        os.tmpdir(),
+        storeFolder,
         "uploads"
     );
 
@@ -166,7 +184,7 @@ const chatUploadsFolder =
 // os.tmpdir() file does not reliably do.
 const usersRegistryFile =
     path.join(
-        dataFolder,
+        userDataFolder,
         "site-chat-users.json"
     );
 
@@ -669,7 +687,7 @@ which is enough to be genuinely useful without a real DB.)
 
 const chatHistoryFile =
     path.join(
-        os.tmpdir(),
+        storeFolder,
         "site-chat-history.json"
     );
 
@@ -3595,7 +3613,7 @@ if (pushEnabled) {
     );
 }
 
-const pushSubscriptionsFile = path.join(os.tmpdir(), "site-chat-push-subs.json");
+const pushSubscriptionsFile = path.join(storeFolder, "site-chat-push-subs.json");
 
 function readPushStore() { return readJsonStore(pushSubscriptionsFile, {}); }
 function writePushStore(store) { writeJsonStore(pushSubscriptionsFile, store); }
@@ -3811,7 +3829,7 @@ function isSafeAvatarUrl(url) {
 // survives a server restart.)
 // ---------------------------------------------------------
 const pendingFriendRequestsFile =
-    path.join(dataFolder, "pending-friend-requests.json");
+    path.join(userDataFolder, "pending-friend-requests.json");
 function readPendingFriendRequests() {
     try {
         return JSON.parse(fs.readFileSync(pendingFriendRequestsFile, "utf8")) || {};
@@ -6648,7 +6666,7 @@ io.on("connection", (socket) => {
 // ---------------------------------------------------------
 
 const groupsFile =
-    path.join(os.tmpdir(), "site-chat-groups.json");
+    path.join(storeFolder, "site-chat-groups.json");
 
 const groupsStore = new Map();
 
@@ -6828,12 +6846,12 @@ bigger change than this pass covers.
 =========================================================
 */
 
-const statusesFile = path.join(os.tmpdir(), "site-chat-statuses.json");
-const channelsFile = path.join(os.tmpdir(), "site-chat-channels.json");
-const communitiesFile = path.join(os.tmpdir(), "site-chat-communities.json");
-const blockedUsersFile = path.join(os.tmpdir(), "site-chat-blocked.json");
-const lastSeenFile = path.join(os.tmpdir(), "site-chat-last-seen.json");
-const userPrivacyFile = path.join(os.tmpdir(), "site-chat-privacy.json");
+const statusesFile = path.join(storeFolder, "site-chat-statuses.json");
+const channelsFile = path.join(storeFolder, "site-chat-channels.json");
+const communitiesFile = path.join(storeFolder, "site-chat-communities.json");
+const blockedUsersFile = path.join(storeFolder, "site-chat-blocked.json");
+const lastSeenFile = path.join(storeFolder, "site-chat-last-seen.json");
+const userPrivacyFile = path.join(storeFolder, "site-chat-privacy.json");
 
 const STATUS_LIFETIME_MS = 24 * 60 * 60 * 1000; // stories disappear after 24h
 
