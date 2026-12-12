@@ -888,7 +888,7 @@ function collectStarredMessagesForUser(userId) {
         }
 
         convo.messages.forEach(m => {
-            if (m.starred) results.push({ ...m, chatId });
+            if (m.starred) results.push({ ...redactViewOnce(withLiveState(m)), chatId });
         });
     }
 
@@ -3848,9 +3848,41 @@ function broadcastChatUserList() {
 // Location and contact attachments are built in the browser, so they
 // are re-checked here before being stored and relayed. Every other
 // attachment kind (uploads, gifs, stickers, polls) passes through as before.
+// View-once media: the real file URL is never sent to the chat. Both
+// sides get a placeholder; only the recipient can ask for the URL, once.
+function redactViewOnce(msg) {
+
+    if (!msg || !msg.viewOnce) return msg;
+
+    return {
+        ...msg,
+        attachment: msg.attachment
+            ? { kind: msg.attachment.kind, viewOnce: true }
+            : null
+    };
+}
+
+// the uploaded file is removed a few minutes after it was opened
+// (long enough for the viewer to finish downloading it)
+const VIEW_ONCE_FILE_TTL_MS = 10 * 60 * 1000;
+
+function scheduleUploadDeletion(url) {
+
+    if (typeof url !== "string" || !url.startsWith("/uploads/")) return;
+
+    const filePath = path.join(chatUploadsFolder, path.basename(url));
+
+    setTimeout(() => {
+        fs.unlink(filePath, () => {});
+    }, VIEW_ONCE_FILE_TTL_MS).unref?.();
+}
+
 function sanitizeAttachment(att) {
 
     if (!att || typeof att !== "object") return null;
+
+    // placeholders (no real file) must never be re-sent or forwarded
+    if (att.viewOnce) return null;
 
     if (att.kind === "location") {
 
@@ -3863,12 +3895,21 @@ function sanitizeAttachment(att) {
 
         const accuracy = Number(att.accuracy);
 
-        return {
+        const out = {
             kind: "location",
             lat,
             lng,
             accuracy: isFinite(accuracy) && accuracy >= 0 ? Math.round(accuracy) : null
         };
+
+        // only an explicit "start live sharing" request makes a live location;
+        // a forwarded live location arrives without it and becomes a plain snapshot
+        if (att.liveStart === true) {
+            out.live = true;
+            out.duration = Number(att.duration) || 0;
+        }
+
+        return out;
     }
 
     if (att.kind === "contact") {
@@ -3888,6 +3929,177 @@ function sanitizeAttachment(att) {
 
     return att;
 }
+
+// ============================================================
+// LIVE LOCATION (1:1 chats)
+// The sharer's browser sends position updates; the server relays
+// them to the other person (and the sharer's own devices) and keeps
+// the latest position on the stored message so it survives a refresh.
+// Only the person who started a share can update or stop it.
+// ============================================================
+
+const LIVE_DURATIONS = [900, 3600, 28800]; // 15 min, 1 hour, 8 hours
+const LIVE_PERSIST_MS = 20 * 1000;
+const liveSessions = new Map();
+
+function livePayload(session) {
+
+    return {
+        liveId: session.liveId,
+        messageId: session.messageId,
+        ownerId: session.ownerId,
+        ownerName: session.ownerName,
+        toId: session.toId,
+        lat: session.lat,
+        lng: session.lng,
+        accuracy: session.accuracy,
+        at: session.updatedAt,
+        until: session.until
+    };
+}
+
+// writes the session's latest position/flags onto its stored message;
+// false if that message no longer exists
+function persistLiveSession(session, extra) {
+
+    const store = readChatHistoryStore();
+    const convo = getOrCreateConversation(store, conversationKey(session.ownerId, session.toId));
+    const msg = convo.messages.find(m => m.id === session.messageId);
+
+    if (!msg || !msg.attachment) return false;
+
+    Object.assign(msg.attachment, {
+        lat: session.lat,
+        lng: session.lng,
+        accuracy: session.accuracy,
+        updatedAt: session.updatedAt
+    }, extra || {});
+
+    writeChatHistoryStore(store);
+
+    return true;
+}
+
+function endLiveSession(session, reason) {
+
+    if (!liveSessions.has(session.liveId)) return;
+
+    liveSessions.delete(session.liveId);
+
+    persistLiveSession(session, { ended: true });
+
+    io.to(session.toId).to(session.ownerId).emit("live-location-ended", {
+        liveId: session.liveId,
+        messageId: session.messageId,
+        ownerId: session.ownerId,
+        toId: session.toId,
+        reason: reason || "stopped"
+    });
+}
+
+// after a server restart the in-memory sessions are gone; rebuild the
+// still-running ones for this user from the stored messages
+function restoreLiveSessionsFor(userId) {
+
+    const store = readChatHistoryStore();
+    const now = Date.now();
+    const found = [];
+
+    for (const key of Object.keys(store)) {
+
+        if (isGroupId(key)) continue;
+        if (!key.split("::").includes(userId)) continue;
+
+        const convo = store[key];
+        if (!convo || !Array.isArray(convo.messages)) continue;
+
+        for (const m of convo.messages) {
+
+            const a = m.attachment;
+
+            if (!a || a.kind !== "location" || !a.live || a.ended || !a.liveId) continue;
+            if (!m.from || m.from.id !== userId || !(a.until > now)) continue;
+
+            if (!liveSessions.has(a.liveId)) {
+                liveSessions.set(a.liveId, {
+                    liveId: a.liveId,
+                    messageId: m.id,
+                    ownerId: userId,
+                    ownerName: m.from.name,
+                    toId: m.toId,
+                    lat: a.lat,
+                    lng: a.lng,
+                    accuracy: a.accuracy,
+                    until: a.until,
+                    updatedAt: a.updatedAt || m.at,
+                    lastUpdateAt: 0,
+                    lastPersist: now,
+                    dirty: false,
+                    ownerSocketId: null
+                });
+            }
+
+            found.push(liveSessions.get(a.liveId));
+        }
+    }
+
+    return found;
+}
+
+// stored location messages carry the freshest known position / ended flag
+function withLiveState(msg) {
+
+    const a = msg && msg.attachment;
+
+    if (!a || a.kind !== "location" || !a.live) return msg;
+
+    const session = liveSessions.get(a.liveId);
+    const now = Date.now();
+
+    if (session) {
+        return {
+            ...msg,
+            attachment: {
+                ...a,
+                lat: session.lat,
+                lng: session.lng,
+                accuracy: session.accuracy,
+                updatedAt: session.updatedAt,
+                ended: session.until <= now
+            }
+        };
+    }
+
+    return {
+        ...msg,
+        attachment: { ...a, ended: !!a.ended || !(a.until > now) }
+    };
+}
+
+setInterval(() => {
+
+    const now = Date.now();
+
+    for (const session of [...liveSessions.values()]) {
+
+        if (session.until <= now) {
+            endLiveSession(session, "expired");
+            continue;
+        }
+
+        if (session.dirty && now - session.lastPersist >= LIVE_PERSIST_MS) {
+
+            if (!persistLiveSession(session)) {
+                endLiveSession(session, "deleted"); // the message was removed
+                continue;
+            }
+
+            session.dirty = false;
+            session.lastPersist = now;
+        }
+    }
+
+}, 5000).unref?.();
 
 io.on("connection", (socket) => {
 
@@ -4107,6 +4319,25 @@ io.on("connection", (socket) => {
 
         socket.emit("joined", { id: chatUserId, name: safeName });
         socket.emit("my-groups", myGroups);
+
+        // live location shares this person started and that are still running,
+        // whose sending device is gone (refresh / reconnect / server restart)
+        const resumable =
+            restoreLiveSessionsFor(chatUserId).filter(live =>
+                live.until > Date.now() &&
+                (!live.ownerSocketId || !io.sockets.sockets.has(live.ownerSocketId))
+            );
+
+        resumable.forEach(live => { live.ownerSocketId = socket.id; });
+
+        if (resumable.length) {
+            socket.emit("live-shares", resumable.map(live => ({
+                liveId: live.liveId,
+                toId: live.toId,
+                until: live.until,
+                messageId: live.messageId
+            })));
+        }
 
         // if a call came in while this user was disconnected (app closed,
         // phone locked) and it's still within its ring window, hand them
@@ -4697,6 +4928,82 @@ io.on("connection", (socket) => {
         // nothing to send (e.g. a location with invalid coordinates)
         if (!message.text && !message.attachment) return;
 
+        // "view once": photos and videos in 1:1 chats only
+        if (
+            payload.viewOnce &&
+            !isGroupId(payload.toId) &&
+            message.attachment &&
+            (message.attachment.kind === "image" || message.attachment.kind === "video") &&
+            typeof message.attachment.url === "string" &&
+            message.attachment.url.startsWith("/uploads/")
+        ) {
+            message.viewOnce = true;
+            message.viewOnceOpened = false;
+        }
+
+        // "live location": 1:1 chats get a running session; in a group it
+        // is just a one-off location
+        let startedLive = null;
+        const liveAtt = message.attachment;
+
+        if (liveAtt && liveAtt.kind === "location" && liveAtt.live) {
+
+            if (isGroupId(payload.toId)) {
+
+                message.attachment = {
+                    kind: "location",
+                    lat: liveAtt.lat,
+                    lng: liveAtt.lng,
+                    accuracy: liveAtt.accuracy
+                };
+
+            } else {
+
+                // a new live share to the same person replaces the old one
+                for (const old of [...liveSessions.values()]) {
+                    if (old.ownerId === chatUserId && old.toId === payload.toId) {
+                        endLiveSession(old, "replaced");
+                    }
+                }
+
+                const duration = LIVE_DURATIONS.includes(liveAtt.duration) ? liveAtt.duration : 3600;
+                const startedAt = Date.now();
+                const liveId = nanoid(10);
+
+                message.attachment = {
+                    kind: "location",
+                    lat: liveAtt.lat,
+                    lng: liveAtt.lng,
+                    accuracy: liveAtt.accuracy,
+                    live: true,
+                    liveId,
+                    duration,
+                    until: startedAt + duration * 1000,
+                    ended: false,
+                    updatedAt: startedAt
+                };
+
+                startedLive = {
+                    liveId,
+                    messageId: message.id,
+                    ownerId: chatUserId,
+                    ownerName: socket.data.name,
+                    toId: payload.toId,
+                    lat: liveAtt.lat,
+                    lng: liveAtt.lng,
+                    accuracy: liveAtt.accuracy,
+                    until: startedAt + duration * 1000,
+                    updatedAt: startedAt,
+                    lastUpdateAt: startedAt,
+                    lastPersist: startedAt,
+                    dirty: false,
+                    ownerSocketId: socket.id
+                };
+
+                liveSessions.set(liveId, startedLive);
+            }
+        }
+
         // persist to disk so it's there next time either side opens
         // this conversation (after a refresh, reconnect, etc.), and
         // stamp an expiry on it if disappearing messages are on for
@@ -4710,8 +5017,20 @@ io.on("connection", (socket) => {
         // with the explicit echo right below. For a 1:1 chat this
         // behaves exactly the same as `io.to` did, since the sender
         // was never in the recipient's personal room anyway.
-        socket.to(payload.toId).emit("chat-message", message);
-        socket.emit("chat-message", message); // echo back to sender
+        const outbound = redactViewOnce(message);
+
+        socket.to(payload.toId).emit("chat-message", outbound);
+        socket.emit("chat-message", outbound); // echo back to sender
+
+        // tells the sharer's browser to start sending position updates
+        if (startedLive) {
+            socket.emit("live-share-started", {
+                liveId: startedLive.liveId,
+                toId: startedLive.toId,
+                until: startedLive.until,
+                messageId: startedLive.messageId
+            });
+        }
 
         // wake up anyone this reached who doesn't have the app open
         // right now via a push notification, so a new message shows
@@ -4763,7 +5082,7 @@ io.on("connection", (socket) => {
 
         socket.emit("chat-history", {
             toId,
-            messages: convo.messages,
+            messages: convo.messages.map(m => redactViewOnce(withLiveState(m))),
             disappearing: convo.disappearing,
             pinnedMessageId: convo.pinnedMessageId || null,
             lastRead: {
@@ -4916,6 +5235,103 @@ io.on("connection", (socket) => {
 
         socket.to(toId).emit("disappearing-updated", update);
         socket.emit("disappearing-updated", { ...update, toId });
+    });
+
+    // The recipient taps a view-once photo/video: hand over the file URL
+    // exactly once, then wipe it from the stored message.
+    socket.on("open-view-once", ({ toId, messageId } = {}) => {
+
+        if (!chatUserId || !toId || !messageId || isGroupId(toId)) return;
+
+        const store = readChatHistoryStore();
+        const convo = getOrCreateConversation(store, conversationKey(chatUserId, toId));
+        const msg = convo.messages.find(m => m.id === messageId);
+
+        // only the person who RECEIVED it can open it
+        if (!msg || !msg.viewOnce || !msg.from || msg.from.id === chatUserId) return;
+
+        if (msg.viewOnceOpened || !msg.attachment || !msg.attachment.url) {
+            socket.emit("view-once-content", { toId, messageId, expired: true });
+            return;
+        }
+
+        const url = msg.attachment.url;
+        const kind = msg.attachment.kind;
+
+        msg.viewOnceOpened = true;
+        msg.viewOnceOpenedAt = Date.now();
+        msg.attachment = { kind, viewOnce: true };
+
+        writeChatHistoryStore(store);
+
+        socket.emit("view-once-content", { toId, messageId, url, kind });
+
+        // sender (and the opener's other devices) see it flip to "Opened"
+        io.to(toId).to(chatUserId).emit("view-once-opened", { messageId, kind });
+
+        scheduleUploadDeletion(url);
+    });
+
+    // position updates from the person sharing live location
+    socket.on("live-location-update", ({ liveId, lat, lng, accuracy } = {}) => {
+
+        if (!chatUserId) return;
+
+        const id = String(liveId || "");
+        if (!id || id.length > 20) return;
+
+        let session = liveSessions.get(id);
+        if (!session) session = restoreLiveSessionsFor(chatUserId).find(l => l.liveId === id);
+
+        if (!session || session.ownerId !== chatUserId) return;
+
+        const now = Date.now();
+
+        if (now >= session.until) {
+            endLiveSession(session, "expired");
+            return;
+        }
+
+        if (isBlockedPair(readBlockedStore(), session.ownerId, session.toId)) {
+            endLiveSession(session, "blocked");
+            return;
+        }
+
+        if (now - session.lastUpdateAt < 1500) return; // flood guard
+
+        const la = Number(lat);
+        const ln = Number(lng);
+
+        if (!isFinite(la) || !isFinite(ln) || Math.abs(la) > 90 || Math.abs(ln) > 180) return;
+
+        const acc = Number(accuracy);
+
+        Object.assign(session, {
+            lat: la,
+            lng: ln,
+            accuracy: isFinite(acc) && acc >= 0 ? Math.round(acc) : null,
+            updatedAt: now,
+            lastUpdateAt: now,
+            ownerSocketId: socket.id,
+            dirty: true
+        });
+
+        io.to(session.toId).to(session.ownerId).emit("live-location", livePayload(session));
+    });
+
+    socket.on("live-location-stop", ({ liveId } = {}) => {
+
+        if (!chatUserId) return;
+
+        const id = String(liveId || "");
+        if (!id || id.length > 20) return;
+
+        let session = liveSessions.get(id);
+        if (!session) session = restoreLiveSessionsFor(chatUserId).find(l => l.liveId === id);
+
+        if (!session || session.ownerId !== chatUserId) return;
+
+        endLiveSession(session, "stopped");
     });
 
     socket.on("typing", (toId) => {
@@ -5074,6 +5490,10 @@ io.on("connection", (socket) => {
         if (!toId || !messageId || !chatUserId) return;
 
         removeStoredMessage(chatUserId, toId, messageId);
+
+        for (const live of [...liveSessions.values()]) {
+            if (live.messageId === messageId) endLiveSession(live, "deleted");
+        }
 
         const payload = {
             messageId,

@@ -9242,7 +9242,7 @@ function sendText() {
 
         const file = pendingFile;
         const forcedKind = pendingForcedKind;
-        const viewOnce = pendingViewOnce;
+        const viewOnce = pendingViewOnce && !activeChat.isGroup;
         const replyTo = replyingTo
             ? {
                 id: replyingTo.id,
@@ -9324,7 +9324,7 @@ function messagePreviewText(msg) {
         if (kind === "video") return "🎥 Video";
         if (kind === "audio") return "🎤 Voice message";
         if (kind === "gif") return "GIF";
-        if (kind === "location") return "📍 Location";
+        if (kind === "location") return msg.attachment.live ? "📍 Live location" : "📍 Location";
         if (kind === "contact") return `👤 ${msg.attachment.name || "Contact"}`;
         if (kind === "sticker") return `${msg.attachment.emoji || "🙂"} Sticker`;
 
@@ -10003,9 +10003,13 @@ function appendMessage(
         if (msg.attachment) {
 
             bubble.appendChild(
-                renderAttachment(
-                    msg.attachment
-                )
+                msg.viewOnce || msg.attachment.viewOnce
+                    ? buildViewOnceEl(msg.attachment.kind, mine, !!msg.viewOnceOpened, msg.id)
+                    : (msg.attachment.kind === "location" && msg.attachment.live && msg.attachment.liveId)
+                        ? renderLiveLocationCard(msg, mine)
+                        : renderAttachment(
+                            msg.attachment
+                        )
             );
 
         }
@@ -11039,6 +11043,810 @@ function renderContactCard(att) {
     return card;
 }
 
+// ============================================================
+// LIVE LOCATION (WhatsApp-style, one-to-one chats)
+// - "Share live location" sends your position every few seconds
+// - the other person sees you moving on the map, and can choose to
+//   share theirs back so you both appear on one map
+// - the page has to stay open while sharing (it's a website, not a
+//   native app), so the screen is kept awake where the browser allows
+// ============================================================
+
+const LIVE_SEND_MIN_MS = 4000;     // never send more often than this
+const LIVE_SEND_MAX_MS = 20000;    // send at least this often, even when still
+const LIVE_MIN_MOVE_M = 8;         // movement that counts as "moved"
+
+const liveTracks = {};    // liveId -> { liveId, messageId, ownerId, ownerName, chatId, lat, lng, accuracy, at, until, ended }
+const myLiveWatches = {}; // liveId -> { watchId, endTimer, lastSentAt, lastLat, lastLng, until }
+const liveCards = {};     // liveId -> Set of rendered chat cards
+let liveWakeLock = null;
+let liveViewer = null;
+
+function haversineMeters(a, b) {
+
+    const R = 6371000;
+    const toRad = (d) => d * Math.PI / 180;
+    const dLat = toRad(b.lat - a.lat);
+    const dLng = toRad(b.lng - a.lng);
+
+    const h =
+        Math.sin(dLat / 2) ** 2 +
+        Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
+
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+function formatDistance(m) {
+    return m < 1000 ? `${Math.max(1, Math.round(m))} m` : `${(m / 1000).toFixed(1)} km`;
+}
+
+function formatAgo(ts) {
+
+    if (!ts) return "a while ago";
+
+    const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+
+    if (s < 10) return "just now";
+    if (s < 60) return `${s}s ago`;
+    if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+
+    return `${Math.floor(s / 3600)} h ago`;
+}
+
+function formatTimeLeft(until) {
+
+    const m = Math.max(0, Math.round((until - Date.now()) / 60000));
+
+    if (m < 1) return "in under a minute";
+    if (m < 60) return `in ${m} min`;
+
+    const h = Math.floor(m / 60);
+    return `in ${h} h ${m % 60} min`;
+}
+
+function isLiveActive(track) {
+    return !!track && !track.ended && track.until > Date.now();
+}
+
+function hasMyActiveShare(chatId) {
+
+    return Object.values(liveTracks).some(t =>
+        me && t.ownerId === me.id && t.chatId === chatId && isLiveActive(t)
+    );
+}
+
+function locationErrorText(err) {
+
+    if (err && err.code === 1) {
+        return "Location permission is blocked. Allow location for this site in your browser settings, then try again.";
+    }
+
+    if (err && err.code === 3) {
+        return "Finding your location took too long. Move to an open area and try again.";
+    }
+
+    return "Couldn't get your location. Check that GPS/location is switched on.";
+}
+
+// remembers (or refreshes) what we know about one live share
+function registerLiveTrack(msg) {
+
+    const a = msg.attachment;
+    let track = liveTracks[a.liveId];
+
+    if (!track) {
+        track = liveTracks[a.liveId] = {
+            liveId: a.liveId,
+            messageId: msg.id,
+            ownerId: msg.from.id,
+            ownerName: msg.from.name,
+            chatId: msg.from.id === (me && me.id) ? msg.toId : msg.from.id,
+            at: 0
+        };
+    }
+
+    track.until = a.until;
+    track.ended = track.ended || !!a.ended;
+
+    const incomingAt = a.updatedAt || 0;
+
+    if (track.lat == null || incomingAt >= (track.at || 0)) {
+        track.lat = Number(a.lat);
+        track.lng = Number(a.lng);
+        track.accuracy = a.accuracy;
+        track.at = incomingAt || track.at || Date.now();
+    }
+
+    return track;
+}
+
+// ---------- chat card ----------
+
+function refreshLiveCard(entry, track) {
+
+    if (track.lat == null) return;
+
+    const active = isLiveActive(track);
+    const mapKey = `${track.lat.toFixed(5)},${track.lng.toFixed(5)}`;
+
+    if (entry.mapKey !== mapKey) {
+        entry.mapKey = mapKey;
+        entry.mapHolder.replaceChildren(buildStaticMap(track.lat, track.lng, 260, 150));
+    }
+
+    entry.info.innerHTML =
+        `<strong><span class="live-dot${active ? "" : " off"}"></span> Live location</strong>` +
+        `<span>${active ? "Updated " + formatAgo(track.at) : "Live location ended"}</span>` +
+        (active ? `<span class="location-open">Ends ${formatTimeLeft(track.until)}</span>` : "");
+
+    entry.actions.replaceChildren();
+
+    if (!active) return;
+
+    if (entry.mine) {
+
+        const stop = document.createElement("button");
+        stop.type = "button";
+        stop.textContent = "Stop sharing";
+        stop.addEventListener("click", (e) => {
+            e.stopPropagation();
+            stopLiveShare(track.liveId);
+        });
+        entry.actions.appendChild(stop);
+
+    } else if (!hasMyActiveShare(track.chatId)) {
+
+        const back = document.createElement("button");
+        back.type = "button";
+        back.textContent = "Share my location too";
+        back.addEventListener("click", (e) => {
+            e.stopPropagation();
+            openShareLocationModal();
+        });
+        entry.actions.appendChild(back);
+    }
+}
+
+function renderLiveLocationCard(msg, mine) {
+
+    const track = registerLiveTrack(msg);
+
+    const card = document.createElement("div");
+    card.className = "location-card live-location-card";
+
+    const mapHolder = document.createElement("div");
+    const info = document.createElement("div");
+    info.className = "location-info";
+    const actions = document.createElement("div");
+    actions.className = "live-actions";
+
+    card.appendChild(mapHolder);
+    card.appendChild(info);
+    card.appendChild(actions);
+
+    const entry = { card, mapHolder, info, actions, mine, mapKey: "", liveId: track.liveId };
+
+    (liveCards[track.liveId] = liveCards[track.liveId] || new Set()).add(entry);
+
+    refreshLiveCard(entry, track);
+
+    card.addEventListener("click", (e) => {
+        if (e.target.closest("button")) return;
+        openLiveViewer(track.chatId);
+    });
+
+    return card;
+}
+
+function refreshAllLiveCards(liveId) {
+
+    const track = liveTracks[liveId];
+    const set = liveCards[liveId];
+
+    if (!track || !set) return;
+
+    set.forEach((entry) => {
+        if (!entry.card.isConnected) { set.delete(entry); return; }
+        refreshLiveCard(entry, track);
+    });
+}
+
+// keeps "Updated 12s ago" / "Ends in ..." honest and expires finished shares
+setInterval(() => {
+
+    Object.keys(liveCards).forEach(refreshAllLiveCards);
+
+    if (liveViewer) liveViewer.refresh();
+
+}, 10000);
+
+// ---------- sending my position ----------
+
+async function requestLiveWakeLock() {
+
+    try {
+
+        if ("wakeLock" in navigator && !liveWakeLock) {
+            liveWakeLock = await navigator.wakeLock.request("screen");
+            liveWakeLock.addEventListener("release", () => { liveWakeLock = null; });
+        }
+
+    } catch (err) { /* not allowed / not supported - sharing still works */ }
+}
+
+function releaseLiveWakeLockIfIdle() {
+
+    if (Object.keys(myLiveWatches).length) return;
+
+    if (liveWakeLock) {
+        liveWakeLock.release().catch(() => {});
+        liveWakeLock = null;
+    }
+}
+
+document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && Object.keys(myLiveWatches).length) {
+        requestLiveWakeLock();
+    }
+});
+
+function stopLiveWatch(liveId) {
+
+    const w = myLiveWatches[liveId];
+    if (!w) return;
+
+    if (w.watchId != null) navigator.geolocation.clearWatch(w.watchId);
+    clearTimeout(w.endTimer);
+
+    delete myLiveWatches[liveId];
+
+    releaseLiveWakeLockIfIdle();
+}
+
+function startLiveWatch(liveId, until) {
+
+    if (!liveId || myLiveWatches[liveId] || !navigator.geolocation) return;
+    if (!(until > Date.now())) return;
+
+    const w = myLiveWatches[liveId] = {
+        watchId: null,
+        endTimer: null,
+        lastSentAt: 0,
+        lastLat: null,
+        lastLng: null,
+        until
+    };
+
+    w.watchId = navigator.geolocation.watchPosition(
+        (pos) => {
+
+            const now = Date.now();
+
+            if (now >= w.until) { stopLiveWatch(liveId); return; }
+            if (!socket.connected) return;
+
+            const lat = pos.coords.latitude;
+            const lng = pos.coords.longitude;
+
+            if (now - w.lastSentAt < LIVE_SEND_MIN_MS) return;
+
+            const moved = w.lastLat == null
+                ? Infinity
+                : haversineMeters({ lat: w.lastLat, lng: w.lastLng }, { lat, lng });
+
+            if (moved < LIVE_MIN_MOVE_M && now - w.lastSentAt < LIVE_SEND_MAX_MS) return;
+
+            w.lastSentAt = now;
+            w.lastLat = lat;
+            w.lastLng = lng;
+
+            socket.emit("live-location-update", {
+                liveId,
+                lat,
+                lng,
+                accuracy: pos.coords.accuracy
+            });
+        },
+        (err) => {
+
+            if (err && err.code === 1) {
+                socket.emit("live-location-stop", { liveId });
+                stopLiveWatch(liveId);
+                showNiceAlert("Location permission was turned off, so live location sharing stopped.", { title: "Sharing stopped" });
+            }
+        },
+        { enableHighAccuracy: true, maximumAge: 5000, timeout: 30000 }
+    );
+
+    w.endTimer = setTimeout(() => stopLiveWatch(liveId), Math.max(0, until - Date.now()));
+
+    requestLiveWakeLock();
+}
+
+function stopLiveShare(liveId) {
+
+    socket.emit("live-location-stop", { liveId });
+    stopLiveWatch(liveId);
+
+    const t = liveTracks[liveId];
+
+    if (t) {
+        t.ended = true;
+        refreshAllLiveCards(liveId);
+        if (liveViewer) liveViewer.refresh();
+    }
+}
+
+function startLiveShare(chatId, durationSeconds) {
+
+    if (!chatId) return;
+
+    if (!navigator.geolocation) {
+        showNiceAlert("Location isn't available on this device or browser.", { title: "Can't share location" });
+        return;
+    }
+
+    if (!window.isSecureContext) {
+        showNiceAlert("Location only works on a secure (https) connection.", { title: "Can't share location" });
+        return;
+    }
+
+    navigator.geolocation.getCurrentPosition(
+        (pos) => {
+
+            socket.emit("chat-message", {
+                toId: chatId,
+                attachment: {
+                    kind: "location",
+                    liveStart: true,
+                    duration: durationSeconds,
+                    lat: pos.coords.latitude,
+                    lng: pos.coords.longitude,
+                    accuracy: pos.coords.accuracy
+                }
+            });
+        },
+        (err) => showNiceAlert(locationErrorText(err), { title: "Location unavailable" }),
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 }
+    );
+}
+
+socket.on("live-share-started", ({ liveId, until } = {}) => startLiveWatch(liveId, until));
+
+socket.on("live-shares", (list) => {
+    (Array.isArray(list) ? list : []).forEach(item => startLiveWatch(item.liveId, item.until));
+});
+
+socket.on("live-location", (p = {}) => {
+
+    if (!p.liveId || !me) return;
+
+    let track = liveTracks[p.liveId];
+
+    if (!track) {
+        track = liveTracks[p.liveId] = {
+            liveId: p.liveId,
+            messageId: p.messageId,
+            ownerId: p.ownerId,
+            ownerName: p.ownerName,
+            chatId: p.ownerId === me.id ? p.toId : p.ownerId
+        };
+    }
+
+    track.lat = Number(p.lat);
+    track.lng = Number(p.lng);
+    track.accuracy = p.accuracy;
+    track.at = p.at || Date.now();
+    track.until = p.until;
+    track.ended = false;
+
+    refreshAllLiveCards(p.liveId);
+    if (liveViewer) liveViewer.refresh();
+});
+
+socket.on("live-location-ended", (p = {}) => {
+
+    const track = liveTracks[p.liveId];
+
+    if (track) track.ended = true;
+
+    stopLiveWatch(p.liveId);
+
+    refreshAllLiveCards(p.liveId);
+    if (liveViewer) liveViewer.refresh();
+});
+
+// ---------- live map viewer (Leaflet) ----------
+
+let leafletPromise = null;
+
+function loadLeaflet() {
+
+    if (window.L) return Promise.resolve();
+    if (leafletPromise) return leafletPromise;
+
+    leafletPromise = new Promise((resolve, reject) => {
+
+        const css = document.createElement("link");
+        css.rel = "stylesheet";
+        css.href = "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css";
+        document.head.appendChild(css);
+
+        const script = document.createElement("script");
+        script.src = "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js";
+        script.onload = () => resolve();
+        script.onerror = () => { leafletPromise = null; reject(new Error("map library failed to load")); };
+        document.head.appendChild(script);
+    });
+
+    return leafletPromise;
+}
+
+async function openLiveViewer(chatId) {
+
+    if (!chatId) return;
+
+    if (liveViewer) liveViewer.close();
+
+    const overlay = document.createElement("div");
+    overlay.className = "live-viewer";
+    overlay.innerHTML =
+        '<div class="live-viewer-head">' +
+            '<button type="button" class="live-viewer-back" aria-label="Close"><i class="fa-solid fa-arrow-left"></i></button>' +
+            '<div class="live-viewer-title"><strong>Live location</strong><small></small></div>' +
+        '</div>' +
+        '<div class="live-viewer-map"><div class="live-viewer-loading">Loading map…</div></div>' +
+        '<div class="live-viewer-foot">' +
+            '<div class="live-viewer-lines"></div>' +
+            '<div class="live-viewer-actions"></div>' +
+        '</div>';
+
+    document.body.appendChild(overlay);
+
+    const mapEl = overlay.querySelector(".live-viewer-map");
+    const titleSmall = overlay.querySelector(".live-viewer-title small");
+    const linesEl = overlay.querySelector(".live-viewer-lines");
+    const actionsEl = overlay.querySelector(".live-viewer-actions");
+
+    const otherName =
+        (friendProfiles[chatId] && friendProfiles[chatId].name) ||
+        (usersOnline[chatId] && usersOnline[chatId].name) ||
+        (activeChat && activeChat.id === chatId && activeChat.name) ||
+        "Contact";
+
+    titleSmall.textContent = `You and ${otherName}`;
+
+    let map = null;
+    let follow = true;
+    let fitting = false;
+    let closed = false;
+    const markers = {}; // ownerId -> { marker, circle }
+
+    const viewer = {
+
+        close() {
+            closed = true;
+            if (map) { map.remove(); map = null; }
+            overlay.remove();
+            if (liveViewer === viewer) liveViewer = null;
+        },
+
+        refresh() {
+
+            if (closed || !map || !me) return;
+
+            const owners = {};
+
+            Object.values(liveTracks).forEach((t) => {
+
+                if (t.chatId !== chatId || t.lat == null || isNaN(t.lat)) return;
+
+                const cur = owners[t.ownerId];
+                const better =
+                    !cur ||
+                    (isLiveActive(t) && !isLiveActive(cur)) ||
+                    (isLiveActive(t) === isLiveActive(cur) && (t.at || 0) > (cur.at || 0));
+
+                if (better) owners[t.ownerId] = t;
+            });
+
+            // markers
+            Object.keys(markers).forEach((id) => {
+                if (!owners[id]) {
+                    map.removeLayer(markers[id].marker);
+                    map.removeLayer(markers[id].circle);
+                    delete markers[id];
+                }
+            });
+
+            const points = [];
+
+            Object.keys(owners).forEach((id) => {
+
+                const t = owners[id];
+                const latlng = [t.lat, t.lng];
+                const isMe = id === me.id;
+                const active = isLiveActive(t);
+
+                points.push(latlng);
+
+                if (!markers[id]) {
+
+                    const initial = ((isMe ? "You" : (t.ownerName || otherName)).trim()[0] || "?").toUpperCase();
+
+                    const icon = L.divIcon({
+                        className: "live-marker",
+                        html: `<div class="live-marker-pin ${isMe ? "me" : "them"}"><span>${escapeHtml(initial)}</span></div>`,
+                        iconSize: [38, 46],
+                        iconAnchor: [19, 44]
+                    });
+
+                    markers[id] = {
+                        marker: L.marker(latlng, { icon }).addTo(map),
+                        circle: L.circle(latlng, {
+                            radius: Math.max(5, Number(t.accuracy) || 20),
+                            color: isMe ? "#2563eb" : "#10b981",
+                            weight: 1,
+                            fillOpacity: 0.12
+                        }).addTo(map)
+                    };
+                }
+
+                markers[id].marker.setLatLng(latlng);
+                markers[id].circle.setLatLng(latlng);
+                markers[id].circle.setRadius(Math.max(5, Number(t.accuracy) || 20));
+
+                const el = markers[id].marker.getElement();
+                if (el) el.classList.toggle("ended", !active);
+            });
+
+            // keep everyone in view until the user pans/zooms themselves
+            if (follow && points.length) {
+
+                fitting = true;
+
+                if (points.length === 1) {
+                    map.setView(points[0], Math.max(map.getZoom(), 16), { animate: false });
+                } else {
+                    map.fitBounds(points, { padding: [60, 60], maxZoom: 17, animate: false });
+                }
+
+                fitting = false;
+            }
+
+            // lines under the map
+            const ids = Object.keys(owners);
+
+            if (!ids.length) {
+                linesEl.textContent = "Nobody is sharing a location right now.";
+            } else {
+
+                linesEl.innerHTML = "";
+
+                ids.forEach((id) => {
+
+                    const t = owners[id];
+                    const row = document.createElement("div");
+                    const who = id === me.id ? "You" : (t.ownerName || otherName);
+                    const acc = Number(t.accuracy);
+
+                    row.textContent =
+                        `${who} · ${isLiveActive(t) ? "updated " + formatAgo(t.at) : "sharing ended"}` +
+                        (isFinite(acc) && acc > 0 ? ` · ±${Math.round(acc)} m` : "");
+
+                    linesEl.appendChild(row);
+                });
+
+                if (owners[me.id] && ids.length > 1) {
+
+                    const otherId = ids.find(id => id !== me.id);
+                    const d = haversineMeters(owners[me.id], owners[otherId]);
+
+                    const dist = document.createElement("div");
+                    dist.className = "live-viewer-distance";
+                    dist.textContent = `${formatDistance(d)} apart`;
+                    linesEl.appendChild(dist);
+                }
+            }
+
+            // buttons
+            actionsEl.replaceChildren();
+
+            const mine = Object.values(liveTracks).find(t =>
+                t.ownerId === me.id && t.chatId === chatId && isLiveActive(t)
+            );
+
+            if (mine) {
+
+                const stop = document.createElement("button");
+                stop.type = "button";
+                stop.textContent = "Stop sharing my location";
+                stop.addEventListener("click", () => stopLiveShare(mine.liveId));
+                actionsEl.appendChild(stop);
+
+            } else {
+
+                const share = document.createElement("button");
+                share.type = "button";
+                share.className = "primary";
+                share.textContent = "Share my live location (1 hour)";
+                share.addEventListener("click", () => startLiveShare(chatId, 3600));
+                actionsEl.appendChild(share);
+            }
+
+            const recenter = document.createElement("button");
+            recenter.type = "button";
+            recenter.textContent = "Recenter";
+            recenter.addEventListener("click", () => { follow = true; viewer.refresh(); });
+            actionsEl.appendChild(recenter);
+        }
+    };
+
+    liveViewer = viewer;
+
+    overlay.querySelector(".live-viewer-back").addEventListener("click", () => viewer.close());
+
+    try {
+        await loadLeaflet();
+    } catch (err) {
+        mapEl.innerHTML = '<div class="live-viewer-loading">The map couldn\'t load. Check your connection.</div>';
+        return;
+    }
+
+    if (closed) return;
+
+    mapEl.innerHTML = "";
+
+    map = L.map(mapEl, { zoomControl: true }).setView([0, 0], 2);
+
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxZoom: 19,
+        attribution: "© OpenStreetMap contributors"
+    }).addTo(map);
+
+    map.on("dragstart", () => { follow = false; });
+    map.on("zoomstart", () => { if (!fitting) follow = false; });
+
+    setTimeout(() => { if (map) map.invalidateSize(); }, 50);
+
+    viewer.refresh();
+}
+
+if ($id("startLiveLocationBtn")) {
+    $id("startLiveLocationBtn").addEventListener("click", () => {
+
+        if (!activeChat || activeChat.isGroup) return;
+
+        const duration = Number($id("liveDurationSelect").value) || 3600;
+
+        locationRequestToken++;
+        closeModal($id("shareLocationModal"));
+
+        startLiveShare(activeChat.id, duration);
+    });
+}
+
+// ---- view once ----
+
+function buildViewOnceEl(kind, mine, opened, messageId) {
+
+    const label = kind === "video" ? "Video" : "Photo";
+
+    const el = document.createElement(!mine && !opened ? "button" : "div");
+    el.className = "view-once-bubble" + (opened ? " opened" : "") + (!mine && !opened ? " view-once-open" : "");
+    if (el.tagName === "BUTTON") el.type = "button";
+
+    el.innerHTML =
+        '<span class="view-once-icon-stack"><i class="fa-regular fa-circle"></i><span>1</span></span>' +
+        `<span>${opened ? (mine ? label + " · Opened" : "Opened") : (mine ? label + " · View once" : label)}</span>`;
+
+    if (!mine && !opened) {
+
+        el.addEventListener("click", (e) => {
+
+            e.stopPropagation();
+
+            if (!activeChat || el.dataset.busy) return;
+
+            el.dataset.busy = "1";
+            el.lastElementChild.textContent = "Opening…";
+
+            socket.emit("open-view-once", { toId: activeChat.id, messageId });
+        });
+    }
+
+    return el;
+}
+
+async function showViewOnceViewer(url, kind) {
+
+    const overlay = document.createElement("div");
+    overlay.className = "media-lightbox view-once-viewer";
+    overlay.innerHTML = '<div class="view-once-loading">Loading…</div>';
+    document.body.appendChild(overlay);
+
+    let blobUrl = null;
+
+    const dismiss = () => {
+        overlay.remove();
+        if (blobUrl) URL.revokeObjectURL(blobUrl);
+    };
+
+    try {
+
+        const r = await fetch(url);
+        if (!r.ok) throw new Error("download failed");
+
+        blobUrl = URL.createObjectURL(await r.blob());
+
+    } catch (err) {
+
+        dismiss();
+        showNiceAlert("This couldn't be loaded, and view-once media can't be opened a second time.", { title: "Couldn't open" });
+        return;
+    }
+
+    overlay.innerHTML = "";
+
+    let media;
+
+    if (kind === "video") {
+        media = document.createElement("video");
+        media.controls = true;
+        media.autoplay = true;
+        media.playsInline = true;
+        media.setAttribute("controlsList", "nodownload noremoteplayback");
+        media.disablePictureInPicture = true;
+    } else {
+        media = document.createElement("img");
+        media.draggable = false;
+    }
+
+    media.src = blobUrl;
+    media.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    const badge = document.createElement("div");
+    badge.className = "view-once-badge";
+    badge.innerHTML = '<i class="fa-regular fa-circle"></i> View once';
+
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "media-lightbox-close";
+    close.setAttribute("aria-label", "Close");
+    close.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+    close.addEventListener("click", dismiss);
+
+    overlay.appendChild(media);
+    overlay.appendChild(badge);
+    overlay.appendChild(close);
+}
+
+socket.on("view-once-content", ({ messageId, url, kind, expired } = {}) => {
+
+    if (expired || !url) {
+        showNiceAlert("This was already opened.", { title: "View once" });
+        markViewOnceOpened(messageId, kind);
+        return;
+    }
+
+    showViewOnceViewer(url, kind);
+});
+
+function markViewOnceOpened(messageId, kind) {
+
+    if (!messagesEl || !messageId) return;
+
+    const row = messagesEl.querySelector(`[data-message-id="${String(messageId).replace(/["\\]/g, "")}"]`);
+    if (!row) return;
+
+    const old = row.querySelector(".view-once-bubble");
+    if (!old) return;
+
+    old.replaceWith(buildViewOnceEl(kind, row.classList.contains("mine"), true, messageId));
+}
+
+socket.on("view-once-opened", ({ messageId, kind } = {}) => markViewOnceOpened(messageId, kind));
+
 // returns an element for the kinds handled here, or null so the
 // original renderAttachment code carries on
 function renderRichAttachment(att) {
@@ -11334,6 +12142,19 @@ function showMediaPreview(file) {
     const sizeEl = document.getElementById("mediaPreviewSize");
 
     if (!bar) return;
+
+    // "view once" only applies to photos and videos in one-to-one chats
+    const voBtn = document.getElementById("viewOnceToggleBtn");
+    if (voBtn) {
+        const isMedia = !!file.type && (file.type.startsWith("image/") || file.type.startsWith("video/"));
+        const allowed = isMedia && !(activeChat && activeChat.isGroup);
+        voBtn.style.display = allowed ? "" : "none";
+        if (!allowed) {
+            pendingViewOnce = false;
+            voBtn.classList.remove("active");
+            voBtn.setAttribute("aria-pressed", "false");
+        }
+    }
 
     if (nameEl) nameEl.textContent = file.name || "attachment";
 
@@ -12029,6 +12850,14 @@ function sendGif(url) {
 
 function openEmojiPanel() {
     if (!emojiPanel) return;
+
+    // only one composer popup at a time: close the attach (documents) menu
+    const attachMenuEl = document.getElementById("attachMenu");
+    if (attachMenuEl && !attachMenuEl.classList.contains("hidden")) {
+        attachMenuEl.classList.add("hidden");
+        if (attachBtn) attachBtn.setAttribute("aria-expanded", "false");
+    }
+
     emojiPanel.classList.remove("hidden");
 }
 
@@ -16993,6 +17822,7 @@ if ($id("chatSearchPrevBtn")) $id("chatSearchPrevBtn").addEventListener("click",
         e.stopPropagation();
         if (!activeChat) return;
         const opening = menu.classList.contains("hidden");
+        if (opening) closeEmojiPanel(); // only one composer popup at a time
         menu.classList.toggle("hidden", !opening);
         btn.setAttribute("aria-expanded", String(opening));
     });
@@ -17063,6 +17893,9 @@ function openShareLocationModal() {
 
     if (preview) preview.innerHTML = "";
     if (sendBtn) sendBtn.disabled = true;
+
+    const liveBox = $id("liveShareBox");
+    if (liveBox) liveBox.style.display = activeChat && activeChat.isGroup ? "none" : "";
 
     openModal(modal);
 

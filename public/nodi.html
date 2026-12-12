@@ -36,7 +36,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 
-    <link rel="stylesheet" href="nodi.css?v=7">
+    <link rel="stylesheet" href="nodi.css?v=9">
 
     <script src="/socket.io/socket.io.js"></script>
 
@@ -1558,6 +1558,7 @@
                     <i class="fa-regular fa-circle"></i>
                     <span>1</span>
                 </span>
+                <span class="view-once-label">View once</span>
 
             </button>
 
@@ -2478,6 +2479,27 @@
             <i class="fa-solid fa-location-arrow"></i> Send your current location
         </button>
 
+        <div id="liveShareBox" class="live-share-box">
+
+            <div class="modal-hint">Or share your live location so they can follow you as you move</div>
+
+            <select id="liveDurationSelect" aria-label="How long to share">
+                <option value="900">For 15 minutes</option>
+                <option value="3600" selected>For 1 hour</option>
+                <option value="28800">For 8 hours</option>
+            </select>
+
+            <button id="startLiveLocationBtn" class="modal-primary-btn" type="button">
+                <i class="fa-solid fa-tower-broadcast"></i> Share live location
+            </button>
+
+            <small class="live-share-note">
+                Keep this page open while sharing. You can stop at any time.
+                They only see your location while you share it.
+            </small>
+
+        </div>
+
     </div>
 
 </div>
@@ -3042,7 +3064,7 @@
 </div>
 
 
-<script src="client.js?v=7"></script>
+<script src="client.js?v=9"></script>
 
 </body>
 </html>
