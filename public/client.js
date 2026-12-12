@@ -13827,6 +13827,7 @@ function promptUnblockMedia(requestOnce) {
         // Allow prompt again, so a pop-up would only be a dead end. Skip
         // it and let the caller carry on (audio-only / listen-only).
         if (await mediaIsBlockedInBrowser()) {
+            showMediaBlockedHelp("Camera & mic", true);
             resolve(null);
             return;
         }
@@ -19165,3 +19166,22 @@ socket.on("joined", () => {
         window.history.replaceState({}, "", window.location.pathname);
     }
 });
+
+// ---- keep the chat header on screen when the phone keyboard opens ----
+(function fitAppAboveKeyboard() {
+    const vv = window.visualViewport;
+    if (!vv || !window.matchMedia("(pointer: coarse)").matches) return;
+
+    const fit = () => {
+        if (vv.scale > 1.01) return; // leave pinch-zoom alone
+        const list = document.getElementById("messages");
+        const atBottom = list && list.scrollHeight - list.scrollTop - list.clientHeight < 120;
+        document.documentElement.style.setProperty("--app-height", `${vv.height}px`);
+        window.scrollTo(0, 0); // undo iOS pushing the whole page up
+        if (atBottom) list.scrollTop = list.scrollHeight;
+    };
+
+    vv.addEventListener("resize", fit);
+    vv.addEventListener("scroll", fit);
+    fit();
+})();

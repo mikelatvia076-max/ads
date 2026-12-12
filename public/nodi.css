@@ -8566,3 +8566,11 @@ html, body {
 }
 
 .live-marker.ended { opacity: 0.55; filter: grayscale(0.7); }
+
+/* Keyboard open: app fits the visible screen, only messages scroll */
+@media (pointer: coarse) {
+    .app { height: var(--app-height, 100dvh) !important; min-height: 0 !important; overflow: hidden; }
+    .chat-area { min-height: 0; }
+    .chat-header { flex-shrink: 0; }
+    .messages { min-height: 0; overflow-y: auto; }
+}
