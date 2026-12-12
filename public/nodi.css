@@ -8595,3 +8595,50 @@ html, body {
 .sticker-create { font-size: 13px !important; border: 1px dashed #64748b !important; border-radius: 10px; min-height: 64px; }
 .sticker-canvas { width: 200px; height: 200px; display: block; margin: 0 auto 10px; }
 .sticker-caption { width: 100%; padding: 10px; margin-bottom: 10px; border-radius: 8px; border: 1px solid #64748b; background: #fff; color: #111; }
+
+
+/* ===== WhatsApp-style sticker panel ===== */
+.emoji-panel { left: 8px; width: min(420px, calc(100vw - 16px)); height: min(380px, calc(var(--app-height, 100dvh) - 160px)); max-height: none; }
+.emoji-panel.hidden { display: none; }
+.emoji-panel-tabs { order: 3; justify-content: center; gap: 6px; padding: 6px; border-bottom: 0; border-top: 1px solid #202938; }
+.emoji-panel .emoji-tab { flex: 0 0 64px; padding: 6px; border-radius: 16px; font-size: 18px; }
+.emoji-panel .emoji-tab.active { background: #1d2c44; box-shadow: none; }
+.gif-label { font-size: 12px; font-weight: 800; border: 2px solid currentColor; border-radius: 5px; padding: 0 3px; }
+#stickerCategoryBar { gap: 2px; padding: 6px 8px; border-bottom: 1px solid #202938; }
+#stickerCategoryBar .emoji-cat-btn { width: 40px; height: 36px; font-size: 17px; }
+#stickerGrid { grid-template-columns: repeat(4, 1fr); align-content: start; gap: 8px; }
+#stickerGrid .sticker-item { font-size: 44px; min-width: 0; user-select: none; -webkit-touch-callout: none; }
+#stickerGrid .sticker-item img { width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+#stickerGrid .sticker-item img.twemoji { width: 56px; height: 56px; }
+.sticker-msg-wrap img, .sticker-msg-wrap .sticker-emoji { cursor: pointer; user-select: none; -webkit-touch-callout: none; }
+.sticker-sheet-overlay { position: fixed; inset: 0; z-index: 100000; display: flex; align-items: flex-end; justify-content: center; background: rgba(0,0,0,.6); }
+.sticker-sheet { width: min(420px, 100%); display: flex; flex-direction: column; align-items: stretch; gap: 4px; padding: 16px; background: #111827; border-radius: 20px 20px 0 0; }
+.sticker-sheet-preview { align-self: center; width: 130px; height: 130px; object-fit: contain; font-size: 100px; line-height: 130px; text-align: center; }
+.sticker-sheet button { display: flex; gap: 14px; padding: 14px; border: 0; border-radius: 10px; background: transparent; color: #f1f5f9; font-size: 15px; }
+.sticker-sheet button:hover { background: #1e293b; }
+
+/* ===== WhatsApp-style call screen ===== */
+.call-controls { bottom: 0; left: 0; right: 0; transform: none; justify-content: space-evenly; gap: 6px; padding: 16px 10px calc(16px + env(safe-area-inset-bottom)); background: #111b21; border-radius: 24px 24px 0 0; z-index: 12; }
+.call-controls .call-control-btn { width: 52px; height: 52px; flex: 0 0 auto; border-radius: 50%; }
+.call-controls [hidden], .call-corner-btn[hidden] { display: none !important; }
+.call-controls .call-control-btn.active-control { background: #fff; color: #111b21; }
+.call-controls .call-control-btn.recording { background: #fff; color: #111b21; }
+.call-controls .call-control-btn.hangup { background: #ea0038; color: #fff; }
+.call-corner-btn { position: absolute; top: 14px; z-index: 13; width: 38px; height: 38px; border: 0; border-radius: 50%; background: rgba(255,255,255,.14); color: #fff; font-size: 15px; }
+.call-corner-btn.add { right: 14px; }
+.call-corner-btn.flip { right: 62px; }
+.local-video { bottom: 105px; }
+.call-more-sheet { position: absolute; left: 10px; right: 10px; bottom: 96px; z-index: 14; max-width: 420px; margin: auto; display: flex; flex-direction: column; padding: 10px; background: #1f2c34; border-radius: 18px; }
+.call-more-sheet.hidden { display: none; }
+.call-more-sheet button { display: flex; align-items: center; gap: 14px; padding: 12px; border: 0; border-radius: 10px; background: transparent; color: #e9edef; font-size: 14px; }
+.call-more-sheet button i { width: 20px; }
+.call-more-sheet button.on, .call-more-sheet button.active-control, .call-more-sheet button.rec-active { color: #25d366; }
+.call-reactions-row { display: flex; justify-content: space-between; border-bottom: 1px solid #2a3942; }
+.call-reactions-row button { font-size: 24px; padding: 8px; }
+.call-peer-note { position: absolute; left: 0; right: 0; bottom: 96px; z-index: 11; text-align: center; font-size: 13px; color: #e9edef; text-shadow: 0 1px 4px #000; pointer-events: none; }
+.call-reaction { position: absolute; left: 50%; bottom: 120px; z-index: 15; font-size: 46px; pointer-events: none; animation: call-float 2.4s ease-out forwards; }
+@keyframes call-float { to { transform: translateY(-260px); opacity: 0; } }
+.incoming-actions .reply-call { background: #334155; color: #fff; border: 0; border-radius: 12px; }
+
+.incoming-actions .reply-call { flex: 1; height: 45px; font-size: 12px; font-weight: 700; }
+.call-top #callStatusText, .call-top .call-timer-text { color: #fff !important; }

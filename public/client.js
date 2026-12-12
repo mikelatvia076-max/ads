@@ -2951,38 +2951,7 @@ window.addEventListener(
 // open, since these aren't about any one conversation.
 // ============================================================
 
-let systemToastTimer = null;
-
-function showSystemToast(text) {
-
-    if (!text) return;
-
-    let toast = document.getElementById("systemToast");
-
-    if (!toast) {
-        toast = document.createElement("div");
-        toast.id = "systemToast";
-        toast.className = "system-toast";
-        document.body.appendChild(toast);
-    }
-
-    toast.textContent = text;
-
-    // restart the "visible" animation even if a toast is already
-    // showing, so a quick run of joins/leaves each get their own turn
-    toast.classList.remove("visible");
-    void toast.offsetWidth; // force reflow so the class removal registers
-    toast.classList.add("visible");
-
-    clearTimeout(systemToastTimer);
-    systemToastTimer = setTimeout(() => {
-        toast.classList.remove("visible");
-    }, 3000);
-}
-
-socket.on("system-message", (text) => {
-    showSystemToast(text);
-});
+// "joined / left the chat" notices are not shown
 
 
 // ============================================================
@@ -11946,7 +11915,9 @@ function renderAttachment(
         twemojify(span);
 
         wrap.appendChild(span);
-        wrap.appendChild(makeStickerFavButton(emoji));
+        attachPress(span,
+            () => openStickerSheet({ key: emoji, emoji }),
+            () => openStickerSheet({ key: emoji, emoji }));
 
         return wrap;
 
@@ -12461,8 +12432,9 @@ const EMOJI_CATEGORIES = [
 ];
 
 const STICKER_PACKS = [
-    { key: "favorites", label: "⭐ Favorites", items: [] }, // populated live from localStorage
-    { key: "mine", label: "➕ My stickers", items: [] }, // photos turned into stickers
+    { key: "recent", label: "Recent", icon: "fa-regular fa-clock", items: [] },
+    { key: "favorites", label: "Favourites", icon: "fa-regular fa-star", items: [] },
+    { key: "mine", label: "My stickers", icon: "fa-regular fa-folder-open", items: [] },
     { key: "classic", label: "Classic", items: [
         "😂","😍","🥳","😎","🤩","😭","😱","🥺",
         "😡","🤔","👍","👏","🙌","🔥","💯","❤️",
@@ -12634,7 +12606,22 @@ function insertEmoji(emoji) {
 
 // ---- sticker tab: packs + favorites ----
 
-let activeStickerPack = "classic";
+let activeStickerPack = "recent";
+
+const RECENT_STICKERS_KEY = "siteChatRecentStickers";
+
+function loadRecentStickers() {
+    try {
+        return JSON.parse(localStorage.getItem(RECENT_STICKERS_KEY) || "[]");
+    } catch (e) {
+        return [];
+    }
+}
+
+function pushRecentSticker(key) {
+    const list = [key, ...loadRecentStickers().filter(k => k !== key)].slice(0, 24);
+    localStorage.setItem(RECENT_STICKERS_KEY, JSON.stringify(list));
+}
 
 function renderStickerCategoryBar() {
 
@@ -12648,9 +12635,15 @@ function renderStickerCategoryBar() {
         btn.type = "button";
         btn.className = "emoji-cat-btn sticker-pack-btn" +
             (pack.key === activeStickerPack ? " active" : "");
-        btn.textContent = pack.label;
+        btn.title = pack.label;
+        btn.setAttribute("aria-label", pack.label);
 
-        twemojify(btn);
+        if (pack.icon) {
+            btn.innerHTML = `<i class="${pack.icon}"></i>`;
+        } else {
+            btn.textContent = pack.items[0];
+            twemojify(btn);
+        }
 
         btn.addEventListener("click", (e) => {
             e.stopPropagation();
@@ -12666,20 +12659,121 @@ function renderStickerCategoryBar() {
 }
 
 function makeStickerFavButton(emoji) {
-
     const starBtn = document.createElement("button");
     starBtn.type = "button";
     starBtn.className = "sticker-fav-btn" + (isFavoriteSticker(emoji) ? " active" : "");
     starBtn.dataset.favEmoji = emoji;
     starBtn.innerHTML = '<i class="fa-solid fa-star"></i>';
-    starBtn.title = isFavoriteSticker(emoji) ? "Remove from favorites" : "Add to favorites";
-
     starBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         toggleFavoriteSticker(emoji);
     });
-
     return starBtn;
+}
+
+// tap does one thing, press-and-hold (or right click) another
+function attachPress(el, onTap, onHold) {
+    let timer = null;
+    let held = false;
+    const cancel = () => clearTimeout(timer);
+    const hold = () => {
+        cancel();
+        if (held) return;
+        held = true;
+        onHold();
+    };
+    el.addEventListener("pointerdown", () => {
+        held = false;
+        timer = setTimeout(hold, 450);
+    });
+    ["pointerup", "pointerleave", "pointercancel"].forEach(type => el.addEventListener(type, cancel));
+    el.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        hold();
+    });
+    el.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (!held) onTap();
+        held = false;
+    });
+}
+
+// turns a saved key (emoji, picture address or "phone:<id>") into something to show and send
+function resolveSticker(key) {
+    if (key.startsWith("phone:")) {
+        const item = (phoneStickers || []).find(i => "phone:" + i.id === key);
+        return item ? { key, src: item.src, send: () => sendPhoneSticker(item) } : null;
+    }
+    if (isStickerUrl(key)) return { key, src: key, send: () => sendPhotoSticker(key) };
+    return { key, emoji: key, send: () => sendSticker(key) };
+}
+
+// the bottom sheet shown when a sticker is held
+function openStickerSheet(sticker, { onSend, onDelete } = {}) {
+    const overlay = document.createElement("div");
+    overlay.className = "sticker-sheet-overlay";
+    const sheet = document.createElement("div");
+    sheet.className = "sticker-sheet";
+
+    const preview = document.createElement(sticker.src ? "img" : "span");
+    preview.className = "sticker-sheet-preview";
+    if (sticker.src) preview.src = sticker.src;
+    else preview.textContent = sticker.emoji;
+    sheet.appendChild(preview);
+
+    const action = (icon, label, run) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.innerHTML = `<i class="${icon}"></i> ${label}`;
+        btn.addEventListener("click", () => {
+            overlay.remove();
+            run();
+        });
+        sheet.appendChild(btn);
+    };
+
+    if (onSend) action("fa-solid fa-paper-plane", "Send", onSend);
+    const fav = isFavoriteSticker(sticker.key);
+    action(fav ? "fa-solid fa-star" : "fa-regular fa-star",
+        fav ? "Remove from favourites" : "Add to favourites",
+        () => toggleFavoriteSticker(sticker.key));
+    if (onDelete) action("fa-regular fa-trash-can", "Delete", onDelete);
+
+    overlay.appendChild(sheet);
+    overlay.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (e.target === overlay) overlay.remove();
+    });
+    document.body.appendChild(overlay);
+}
+
+function addStickerTile(sticker, onDelete) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "sticker-item";
+    btn.title = "Send sticker";
+    if (sticker.src) {
+        const img = document.createElement("img");
+        img.src = sticker.src;
+        img.alt = "Sticker";
+        img.loading = "lazy";
+        img.draggable = false;
+        img.className = "my-sticker-thumb";
+        btn.appendChild(img);
+    } else {
+        btn.textContent = sticker.emoji;
+        twemojify(btn);
+    }
+    attachPress(btn, sticker.send, () => openStickerSheet(sticker, { onSend: sticker.send, onDelete }));
+    stickerGrid.appendChild(btn);
+}
+
+function addStickerHint(text) {
+    const hint = document.createElement("div");
+    hint.className = "emoji-empty-hint";
+    hint.textContent = text;
+    stickerGrid.appendChild(hint);
 }
 
 function renderActiveStickerPack() {
@@ -12694,57 +12788,24 @@ function renderActiveStickerPack() {
     }
 
     const pack = STICKER_PACKS.find((p) => p.key === activeStickerPack);
+    let keys = pack ? pack.items : [];
+    if (activeStickerPack === "favorites") keys = Array.from(favoriteStickers);
+    if (activeStickerPack === "recent") keys = loadRecentStickers();
 
-    const items = pack && pack.key === "favorites"
-        ? Array.from(favoriteStickers)
-        : (pack ? pack.items : []);
+    const items = keys.map(resolveSticker).filter(Boolean);
+    items.forEach(sticker => addStickerTile(sticker));
 
-    if (items.length === 0) {
-
-        const empty = document.createElement("div");
-        empty.className = "emoji-empty-hint";
-        empty.textContent =
-            pack && pack.key === "favorites"
-                ? "Tap the star on any sticker to save it here."
-                : "No stickers in this pack.";
-
-        stickerGrid.appendChild(empty);
-        return;
+    if (!items.length) {
+        addStickerHint(activeStickerPack === "recent"
+            ? "Stickers you send appear here."
+            : "Press and hold a sticker to add it to favourites.");
     }
-
-    items.forEach((emoji) => {
-
-        const wrap = document.createElement("div");
-        wrap.className = "sticker-item-wrap";
-
-        if (isStickerUrl(emoji)) {
-            wrap.append(
-                makeStickerTile(emoji, () => sendPhotoSticker(emoji)),
-                makeStickerFavButton(emoji)
-            );
-            stickerGrid.appendChild(wrap);
-            return;
-        }
-
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "sticker-item";
-        btn.textContent = emoji;
-        btn.title = "Send sticker";
-
-        btn.addEventListener("click", () => sendSticker(emoji));
-        twemojify(btn);
-
-        wrap.appendChild(btn);
-        wrap.appendChild(makeStickerFavButton(emoji));
-
-        stickerGrid.appendChild(wrap);
-    });
 }
 
 function sendSticker(emoji) {
 
     if (!activeChat) return;
+    pushRecentSticker(emoji);
 
     socket.emit(
         "chat-message",
@@ -13720,14 +13781,7 @@ const HIGH_QUALITY_AUDIO_CONSTRAINTS = {
     echoCancellation: { ideal: true },
     noiseSuppression: { ideal: true },
     autoGainControl: { ideal: true },
-    channelCount: 1,
-    sampleRate: 48000,
-    googEchoCancellation: true,
-    googEchoCancellation2: true,
-    googExperimentalEchoCancellation: true,
-    googAutoGainControl: true,
-    googNoiseSuppression: true,
-    googHighpassFilter: true
+    channelCount: 1
 };
 
 // `{ ideal: true }` above still lets the browser silently connect the
@@ -14297,7 +14351,7 @@ function showGroupPeerTile(peerId, name, stream) {
     // group call from feeding back into itself.
     if (videoEl && videoEl.srcObject !== stream) {
         videoEl.srcObject = stream;
-        videoEl.muted = !speakerOn;
+        videoEl.volume = speakerOn ? 1 : QUIET_VOLUME;
         videoEl.play().catch(() => {});
     }
 
@@ -15510,17 +15564,7 @@ function endCallCleanup() {
         floatingCallBubbleIcon.innerHTML = DEFAULT_INCOMING_CALL_ICON;
     }
 
-    speakerOn = true;
-
-    if (speakerBtn) {
-
-        speakerBtn.classList.remove("speaker-off");
-
-        const speakerIcon = speakerBtn.querySelector("i");
-        if (speakerIcon) speakerIcon.className = "fa-solid fa-volume-high";
-
-    }
-
+    speakerOn = false;
 
     if (localVideo) {
 
@@ -15635,6 +15679,9 @@ if (muteBtn) {
                 "recording",
                 !track.enabled
             );
+            const micIcon = muteBtn.querySelector("i");
+            if (micIcon) micIcon.className = track.enabled ? "fa-solid fa-microphone" : "fa-solid fa-microphone-slash";
+            sendCallSignal("muted", !track.enabled);
 
         }
     );
@@ -15649,33 +15696,22 @@ if (muteBtn) {
 // remote stream and every group-call tile's audio at once, so it
 // works the same regardless of how many people are on the call.
 
+const QUIET_VOLUME = 0.45; // lower playback gives the mic less to pick up
+
+function applyCallVolume() {
+    const volume = speakerOn ? 1 : QUIET_VOLUME;
+    document.querySelectorAll("#remoteVideo, .call-tile video").forEach(v => {
+        v.muted = false;
+        v.volume = volume;
+    });
+    if (speakerBtn) speakerBtn.classList.toggle("active-control", speakerOn);
+}
+
 if (speakerBtn) {
-
-    speakerBtn.addEventListener(
-        "click",
-        () => {
-
-            speakerOn = !speakerOn;
-
-            speakerBtn.classList.toggle("speaker-off", !speakerOn);
-
-            const icon = speakerBtn.querySelector("i");
-            if (icon) {
-                icon.className =
-                    speakerOn
-                        ? "fa-solid fa-volume-high"
-                        : "fa-solid fa-volume-xmark";
-            }
-
-            if (remoteVideo) remoteVideo.muted = !speakerOn;
-
-            document
-                .querySelectorAll(".call-tile video")
-                .forEach(v => { v.muted = !speakerOn; });
-
-        }
-    );
-
+    speakerBtn.addEventListener("click", () => {
+        speakerOn = !speakerOn;
+        applyCallVolume();
+    });
 }
 
 
@@ -19345,13 +19381,14 @@ function loadMyStickers() {
 
 function sendPhotoSticker(url) {
     if (!activeChat) return;
+    pushRecentSticker(url);
     socket.emit("chat-message", { toId: activeChat.id, attachment: { kind: "sticker", url } });
     closeEmojiPanel();
 }
 
 // stickers loaded from the phone are kept in the browser's own database,
 // and are only uploaded when one is actually sent
-let phoneStickers = null; // null until read from the database
+var phoneStickers = null; // null until read from the database
 
 function stickerDb() {
     return new Promise((resolve, reject) => {
@@ -19381,7 +19418,7 @@ async function loadPhoneStickers() {
         console.error("Could not read saved stickers:", error);
         phoneStickers = [];
     }
-    if (activeStickerPack === "mine") renderActiveStickerPack();
+    renderActiveStickerPack();
 }
 loadPhoneStickers();
 
@@ -19427,6 +19464,7 @@ async function sendPhoneSticker(item) {
             item.url = data.url;
         }
         socket.emit("chat-message", { toId: chat.id, attachment: { kind: "sticker", url: item.url } });
+        pushRecentSticker("phone:" + item.id);
         closeEmojiPanel();
     } catch (error) {
         showNiceAlert("Couldn't send the sticker. Try again.", { title: "Sticker" });
@@ -19437,42 +19475,9 @@ function isStickerUrl(value) {
     return /^(https?:\/\/|\/)/.test(value);
 }
 
-function makeStickerTile(src, onSend) {
-    const send = document.createElement("button");
-    send.type = "button";
-    send.className = "sticker-item";
-    send.title = "Send sticker";
-    const img = document.createElement("img");
-    img.src = src;
-    img.alt = "Sticker";
-    img.loading = "lazy";
-    img.className = "my-sticker-thumb";
-    send.appendChild(img);
-    send.addEventListener("click", onSend);
-    return send;
-}
-
 function renderMyStickers() {
-    const addTile = (src, onSend, onRemove) => {
-        const wrap = document.createElement("div");
-        wrap.className = "sticker-item-wrap";
-
-        const remove = document.createElement("button");
-        remove.type = "button";
-        remove.className = "my-sticker-remove";
-        remove.title = "Remove sticker";
-        remove.textContent = "×";
-        remove.addEventListener("click", (e) => {
-            e.stopPropagation();
-            onRemove();
-        });
-
-        wrap.append(makeStickerTile(src, onSend), remove);
-        stickerGrid.appendChild(wrap);
-    };
-
     (phoneStickers || []).forEach((item) => {
-        addTile(item.src, () => sendPhoneSticker(item), async () => {
+        addStickerTile(resolveSticker("phone:" + item.id), async () => {
             await stickerStore("readwrite", store => store.delete(item.id));
             URL.revokeObjectURL(item.src);
             phoneStickers = phoneStickers.filter(other => other !== item);
@@ -19482,18 +19487,13 @@ function renderMyStickers() {
 
     // stickers saved before this change
     loadMyStickers().forEach((url) => {
-        addTile(url, () => sendPhotoSticker(url), () => {
+        addStickerTile(resolveSticker(url), () => {
             localStorage.setItem(MY_STICKERS_KEY, JSON.stringify(loadMyStickers().filter(u => u !== url)));
             renderActiveStickerPack();
         });
     });
 
-    if (myStickersEmpty()) {
-        const hint = document.createElement("div");
-        hint.className = "emoji-empty-hint";
-        hint.textContent = "Tap ➕ My stickers, then select your WhatsApp stickers.";
-        stickerGrid.appendChild(hint);
-    }
+    if (myStickersEmpty()) addStickerHint("Tap the folder again, then select your WhatsApp stickers.");
 }
 
 // a photo sticker inside the chat, with a button to keep a copy
@@ -19504,6 +19504,168 @@ function buildPhotoSticker(url) {
     img.src = url;
     img.alt = "Sticker";
     img.className = "photo-sticker";
-    wrap.append(img, makeStickerFavButton(url));
+    const open = () => openStickerSheet({ key: url, src: url });
+    img.draggable = false;
+    attachPress(img, open, open);
+    wrap.append(img);
     return wrap;
 }
+
+
+// ============================================================
+// CALL SCREEN EXTRAS: camera on/off, flip, more menu,
+// raise hand, reactions, message, muted / camera-off labels
+// ============================================================
+function sendCallSignal(type, value) {
+    const ids = new Set([callPartnerId, ...groupPeers.keys()]);
+    ids.forEach(toId => { if (toId) socket.emit("call-signal", { toId, type, value }); });
+}
+
+(function setupCallExtras() {
+    const overlay = document.getElementById("callOverlay");
+    const win = overlay && overlay.querySelector(".call-window");
+    if (!win) return;
+
+    const byId = id => document.getElementById(id);
+    const cameraBtn = byId("cameraBtn");
+    const flipBtn = byId("flipCameraBtn");
+    const moreBtn = byId("moreCallBtn");
+    const sheet = byId("callMoreSheet");
+    const handBtn = byId("raiseHandBtn");
+    const peerNote = byId("callPeerNote");
+    let facing = "user";
+    let flipping = false;
+    let handUp = false;
+    let peerMuted = false;
+
+    const setCameraIcon = on => {
+        cameraBtn.querySelector("i").className = on ? "fa-solid fa-video" : "fa-solid fa-video-slash";
+        cameraBtn.classList.toggle("recording", !on);
+    };
+
+    const syncVideoButtons = () => {
+        const video = currentCallType === "video";
+        cameraBtn.hidden = !video;
+        flipBtn.hidden = !video;
+    };
+
+    const reset = () => {
+        facing = "user";
+        handUp = peerMuted = false;
+        sheet.classList.add("hidden");
+        handBtn.classList.remove("on");
+        muteBtn.classList.remove("recording");
+        muteBtn.querySelector("i").className = "fa-solid fa-microphone";
+        setCameraIcon(true);
+        peerNote.textContent = "";
+    };
+
+    new MutationObserver(() => {
+        reset();
+        if (overlay.dataset.callActive !== "true") return;
+        speakerOn = currentCallType === "video";
+        // currentCallType can be set just after the screen opens
+        setTimeout(() => { syncVideoButtons(); applyCallVolume(); }, 0);
+    }).observe(overlay, { attributes: true, attributeFilter: ["data-call-active"] });
+
+    // a voice call switching to video
+    if (remoteVideo) {
+        new MutationObserver(syncVideoButtons)
+            .observe(remoteVideo, { attributes: true, attributeFilter: ["style"] });
+        remoteVideo.addEventListener("loadedmetadata", applyCallVolume);
+    }
+
+    cameraBtn.addEventListener("click", () => {
+        const track = localStream && localStream.getVideoTracks()[0];
+        if (!track) return;
+        track.enabled = !track.enabled;
+        setCameraIcon(track.enabled);
+        sendCallSignal("camera", track.enabled);
+    });
+
+    flipBtn.addEventListener("click", async () => {
+        if (flipping || screenShareStream || !localStream) return;
+        const old = localStream.getVideoTracks()[0];
+        if (!old) return;
+        flipping = true;
+        const stream = localStream;
+        const open = mode => navigator.mediaDevices.getUserMedia({ video: { facingMode: mode } });
+        const next = facing === "user" ? "environment" : "user";
+        const wasOn = old.enabled;
+        old.stop(); // many phones only allow one camera at a time
+        let track = null;
+        try {
+            track = (await open(next)).getVideoTracks()[0];
+            facing = next;
+        } catch (error) {
+            try { track = (await open(facing)).getVideoTracks()[0]; } catch (e) {}
+        }
+        flipping = false;
+        if (!track) return;
+        if (stream !== localStream) { track.stop(); return; } // call ended meanwhile
+        track.enabled = wasOn;
+        const connections = [pc, ...Array.from(groupPeers.values(), entry => entry.pc)].filter(Boolean);
+        await Promise.all(connections.map(conn => {
+            const sender = conn.getSenders().find(x => x.track === old);
+            return sender ? sender.replaceTrack(track) : null;
+        }));
+        stream.removeTrack(old);
+        stream.addTrack(track);
+        cameraTrack = track;
+        localVideo.srcObject = null;
+        localVideo.srcObject = stream;
+    });
+
+    moreBtn.addEventListener("click", () => sheet.classList.toggle("hidden"));
+    sheet.addEventListener("click", (e) => {
+        if (e.target.closest("button")) sheet.classList.add("hidden");
+    });
+
+    handBtn.addEventListener("click", () => {
+        handUp = !handUp;
+        handBtn.classList.toggle("on", handUp);
+        sendCallSignal("hand", handUp);
+    });
+
+    const floatEmoji = (emoji) => {
+        const el = document.createElement("div");
+        el.className = "call-reaction";
+        el.textContent = emoji;
+        win.appendChild(el);
+        setTimeout(() => el.remove(), 2500);
+    };
+
+    sheet.querySelectorAll("[data-reaction]").forEach(btn => {
+        btn.addEventListener("click", () => {
+            floatEmoji(btn.dataset.reaction);
+            sendCallSignal("reaction", btn.dataset.reaction);
+        });
+    });
+
+    byId("callMessageBtn").addEventListener("click", () => byId("minimizeCallBtn").click());
+
+    socket.on("call-signal", ({ fromId, fromName, type, value } = {}) => {
+        if (fromId !== callPartnerId && !groupPeers.has(fromId)) return;
+        const name = fromName || "Participant";
+        if (type === "reaction") floatEmoji(String(value).slice(0, 4));
+        if (type === "hand") peerNote.textContent = value ? `✋ ${name} raised their hand` : "";
+        if (type === "muted") {
+            peerMuted = !!value;
+            peerNote.textContent = peerMuted ? `${name} muted their mic` : "";
+        }
+        if (type === "camera" && fromId === callPartnerId && callRemoteAvatar) {
+            callRemoteAvatar.classList.toggle("hidden", !!value);
+            remoteVideo.style.visibility = value ? "" : "hidden";
+        }
+    });
+    new MutationObserver(() => { if (remoteVideo) remoteVideo.style.visibility = ""; })
+        .observe(overlay, { attributes: true, attributeFilter: ["data-call-active"] });
+
+    // decline an incoming call and reply with a message
+    byId("replyCallBtn").addEventListener("click", () => {
+        const fromId = pendingOffer && pendingOffer.fromId;
+        if (!fromId) return;
+        declineCallBtn.click();
+        socket.emit("chat-message", { toId: fromId, text: "Can't talk now. I'll call you back." });
+    });
+})();

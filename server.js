@@ -5654,6 +5654,12 @@ io.on("connection", (socket) => {
         io.to(toId).emit("call-rejected", { fromId: chatUserId });
     });
 
+    // mute / camera / raised hand / reaction notices during a call
+    socket.on("call-signal", ({ toId, type, value } = {}) => {
+        if (!toId || !chatUserId) return;
+        io.to(toId).emit("call-signal", { fromId: chatUserId, fromName: socket.data.name, type, value });
+    });
+
     socket.on("call-end", ({ toId }) => {
         clearPendingCall(toId);
         clearPendingCall(chatUserId);

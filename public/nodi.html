@@ -36,7 +36,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 
-    <link rel="stylesheet" href="nodi.css?v=9">
+    <link rel="stylesheet" href="nodi.css?v=10">
 
     <script src="/socket.io/socket.io.js"></script>
 
@@ -1656,19 +1656,19 @@
                     <button
                         class="emoji-tab active"
                         data-tab="emoji">
-                        😀 Emoji
+                        <i class="fa-regular fa-face-smile" title="Emoji" aria-label="Emoji"></i>
                     </button>
 
                     <button
                         class="emoji-tab"
                         data-tab="stickers">
-                        🏷️ Stickers
+                        <i class="fa-regular fa-note-sticky" title="Stickers" aria-label="Stickers"></i>
                     </button>
 
                     <button
                         class="emoji-tab"
                         data-tab="gifs">
-                        🎬 GIFs
+                        <span class="gif-label">GIF</span>
                     </button>
 
                 </div>
@@ -1972,100 +1972,49 @@
 
         <!-- Call Controls -->
 
-        <div class="call-controls">
+        <div id="callPeerNote" class="call-peer-note"></div>
 
-            <!-- Mute -->
-
-            <button
-                id="muteBtn"
-                class="call-control-btn"
-                title="Mute microphone"
-                aria-label="Mute microphone">
-
-                <i class="fa-solid fa-microphone"></i>
-
-            </button>
-
-
-            <!-- Speaker -->
-
-            <button
-                id="speakerBtn"
-                class="call-control-btn"
-                title="Speaker"
-                aria-label="Toggle speaker">
-
-                <i class="fa-solid fa-volume-high"></i>
-
-            </button>
-
-
-            <!-- Switch to video -->
-
-            <button
-                id="toVideoBtn"
-                class="call-control-btn"
-                title="Switch to video"
-                aria-label="Switch to video call"
-                hidden>
-
-                <i class="fa-solid fa-video"></i>
-
-            </button>
-
-
-            <!-- Share Screen -->
-
-            <button
-                id="screenShareBtn"
-                class="call-control-btn"
-                title="Share screen"
-                aria-label="Share screen">
-
-                <i class="fa-solid fa-display"></i>
-
-            </button>
-
-
-            <!-- Record Call -->
-
-            <button
-                id="recordCallBtn"
-                class="call-control-btn"
-                title="Record call"
-                aria-label="Record call">
-
-                <i class="fa-solid fa-circle"></i>
-
-            </button>
-
-
-            <!-- Add Participant -->
-
-            <button
-                id="addParticipantBtn"
-                class="call-control-btn"
-                title="Add participant"
-                aria-label="Add participant"
-                hidden>
-
+            <button type="button" id="addParticipantBtn" class="call-corner-btn add" title="Add participant" aria-label="Add participant" hidden>
                 <i class="fa-solid fa-user-plus"></i>
-
+            </button>
+            <button type="button" id="flipCameraBtn" class="call-corner-btn flip" title="Flip camera" aria-label="Flip camera" hidden>
+                <i class="fa-solid fa-camera-rotate"></i>
             </button>
 
+        <div id="callMoreSheet" class="call-more-sheet hidden">
+            <div class="call-reactions-row">
+                <button type="button" data-reaction="👍">👍</button>
+                <button type="button" data-reaction="❤️">❤️</button>
+                <button type="button" data-reaction="😂">😂</button>
+                <button type="button" data-reaction="😮">😮</button>
+                <button type="button" data-reaction="😢">😢</button>
+                <button type="button" data-reaction="🙏">🙏</button>
+            </div>
+                <button type="button" id="raiseHandBtn"><i class="fa-regular fa-hand"></i><span>Raise hand</span></button>
+                <button type="button" id="callMessageBtn"><i class="fa-regular fa-message"></i><span>Send message</span></button>
+                <button type="button" id="screenShareBtn"><i class="fa-solid fa-display"></i><span>Share screen</span></button>
+                <button type="button" id="recordCallBtn"><i class="fa-solid fa-circle"></i><span>Record call</span></button>
+        </div>
 
-            <!-- Hang Up -->
-
-            <button
-                id="hangupBtn"
-                class="call-control-btn hangup"
-                title="End call"
-                aria-label="End call">
-
-                <i class="fa-solid fa-phone"></i>
-
+        <div class="call-controls">
+            <button type="button" id="moreCallBtn" class="call-control-btn" title="More options" aria-label="More options">
+                <i class="fa-solid fa-ellipsis"></i>
             </button>
-
+            <button type="button" id="toVideoBtn" class="call-control-btn" title="Switch to video" aria-label="Switch to video" hidden>
+                <i class="fa-solid fa-video"></i>
+            </button>
+            <button type="button" id="cameraBtn" class="call-control-btn" title="Camera on or off" aria-label="Camera on or off" hidden>
+                <i class="fa-solid fa-video"></i>
+            </button>
+            <button type="button" id="speakerBtn" class="call-control-btn" title="Speaker" aria-label="Speaker">
+                <i class="fa-solid fa-volume-high"></i>
+            </button>
+            <button type="button" id="muteBtn" class="call-control-btn" title="Mute microphone" aria-label="Mute microphone">
+                <i class="fa-solid fa-microphone"></i>
+            </button>
+            <button type="button" id="hangupBtn" class="call-control-btn hangup" title="End call" aria-label="End call">
+                <i class="fa-solid fa-phone-slash"></i>
+            </button>
         </div>
 
 
@@ -2139,27 +2088,19 @@
 
         <div class="incoming-actions">
 
-            <!-- Accept -->
-
-            <button
-                id="acceptCallBtn"
-                class="accept-call">
-
-                <i class="fa-solid fa-phone"></i>
-                Accept
-
-            </button>
-
-
-            <!-- Decline -->
-
-            <button
-                id="declineCallBtn"
-                class="decline-call">
-
+            <button id="declineCallBtn" class="decline-call">
                 <i class="fa-solid fa-phone-slash"></i>
                 Decline
+            </button>
 
+            <button id="replyCallBtn" type="button" class="reply-call">
+                <i class="fa-solid fa-message"></i>
+                Message
+            </button>
+
+            <button id="acceptCallBtn" class="accept-call">
+                <i class="fa-solid fa-phone"></i>
+                Accept
             </button>
 
         </div>
@@ -3078,7 +3019,7 @@
 </div>
 
 
-<script src="client.js?v=10"></script>
+<script src="client.js?v=11"></script>
 
 </body>
 </html>
