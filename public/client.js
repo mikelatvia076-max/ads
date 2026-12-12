@@ -19727,7 +19727,7 @@ function sendCallSignal(type, value) {
 // tones are used instead so the user never gets silence.
 // ------------------------------------------------------------
 
-let phoneRingTimer = null;
+var phoneRingTimer = null;
 
 function phoneSoundsAvailable() {
     return (
@@ -20003,7 +20003,7 @@ function buildVoiceNotePlayer(url, opts) {
 // 3. VIEW-ONCE VOICE NOTES (toggle on the recording bar)
 // ------------------------------------------------------------
 
-let pendingVoiceViewOnce = false;
+var pendingVoiceViewOnce = false;
 
 function voiceViewOnceFlag() {
 
@@ -20066,7 +20066,7 @@ function voiceViewOnceFlag() {
 // person sees the effect too.
 // ------------------------------------------------------------
 
-const CALL_FILTERS = {
+var CALL_FILTERS = {
     none:    { label: "Original", css: "" },
     warm:    { label: "Warm",     css: "sepia(0.25) saturate(1.3) hue-rotate(-10deg) brightness(1.05)" },
     cool:    { label: "Cool",     css: "saturate(1.1) hue-rotate(15deg) brightness(1.03) contrast(1.05)" },
@@ -20077,16 +20077,16 @@ const CALL_FILTERS = {
     dream:   { label: "Dreamy",   css: "blur(0.6px) brightness(1.1) saturate(1.2)" }
 };
 
-let callEffect = { filter: "none", touchUp: false, lowLight: false };
+var callEffect = { filter: "none", touchUp: false, lowLight: false };
 
-let fxCanvas = null;
-let fxCtx = null;
-let fxVideo = null;
-let fxStream = null;
-let fxTrack = null;
-let fxTimer = null;
-let fxSourceTrack = null;
-let fxTick = 0;
+var fxCanvas = null;
+var fxCtx = null;
+var fxVideo = null;
+var fxStream = null;
+var fxTrack = null;
+var fxTimer = null;
+var fxSourceTrack = null;
+var fxTick = 0;
 
 function callEffectsSupported() {
     try {
@@ -20304,22 +20304,24 @@ function syncCallEffectsSheet() {
 // 5. CALL-LOG FILTERS + MISSED-CALL LOGGING
 // ------------------------------------------------------------
 
-let callHistoryFilter = "all";
+var callHistoryFilter = "all";
 
 function applyCallHistoryFilter(list) {
 
     const emptyTitle = document.querySelector("#noCallHistory strong");
     const emptyText = document.querySelector("#noCallHistory span");
 
+    const flt = callHistoryFilter || "all";
+
     let out = list;
 
-    if (callHistoryFilter === "missed") out = list.filter(e => e.direction === "missed");
-    else if (callHistoryFilter === "voice") out = list.filter(e => e.callType !== "video");
-    else if (callHistoryFilter === "video") out = list.filter(e => e.callType === "video");
+    if (flt === "missed") out = list.filter(e => e.direction === "missed");
+    else if (flt === "voice") out = list.filter(e => e.callType !== "video");
+    else if (flt === "video") out = list.filter(e => e.callType === "video");
 
     const names = { all: "No recent calls", missed: "No missed calls", voice: "No voice calls", video: "No video calls" };
-    if (emptyTitle) emptyTitle.textContent = names[callHistoryFilter] || names.all;
-    if (emptyText) emptyText.textContent = callHistoryFilter === "all"
+    if (emptyTitle) emptyTitle.textContent = names[flt] || names.all;
+    if (emptyText) emptyText.textContent = flt === "all"
         ? "Your call history will appear here."
         : "Nothing matches this filter.";
 
@@ -20419,3 +20421,11 @@ function markMissedCallIfRinging() {
     });
 
 })();
+
+// "Phone default" needs notification permission to use the phone's own
+// sound - ask on the first tap if it hasn't been decided yet.
+document.addEventListener("click", function askOnce() {
+    if (getSoundChoice("Ringtone") === "device" || getSoundChoice("Notification") === "device") {
+        askPhoneSoundPermission();
+    }
+}, { once: true });
