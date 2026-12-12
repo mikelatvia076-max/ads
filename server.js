@@ -4438,6 +4438,7 @@ io.on("connection", (socket) => {
         }
 
         rememberUserPhone(safeName, safePhone);
+        notifyAdminOfNewUser(safeName); // not awaited: sign-up never waits on email
 
         socket.emit("account-created", {
             name: safeName,
@@ -9574,3 +9575,28 @@ process.on(
     "SIGTERM",
     () => shutdown("SIGTERM")
 );
+// ---- private email to the site owner when someone signs up ----
+async function notifyAdminOfNewUser(name) {
+    const { RESEND_API_KEY, ADMIN_EMAIL } = process.env;
+    if (!RESEND_API_KEY || !ADMIN_EMAIL) return;
+
+    try {
+        const res = await fetch("https://api.resend.com/emails", {
+            method: "POST",
+            headers: {
+                Authorization: `Bearer ${RESEND_API_KEY}`,
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+                from: "Site Chat <onboarding@resend.dev>",
+                to: [ADMIN_EMAIL],
+                subject: "New user joined",
+                text: `${name} created an account on ${new Date().toLocaleString("en-KE", { timeZone: "Africa/Nairobi" })}.`
+            }),
+            signal: AbortSignal.timeout(10000)
+        });
+        if (!res.ok) console.error("Signup email failed:", res.status, await res.text());
+    } catch (error) {
+        console.error("Signup email failed:", error.message);
+    }
+}
