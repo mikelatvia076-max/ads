@@ -1102,11 +1102,15 @@ the browser; uses GIPHY's public API)
 // rate-limited and NOT meant for production. Get a free key at
 // https://developers.giphy.com and set GIPHY_API_KEY in your .env
 // before shipping this for real.
+// strip stray spaces/quotes that often sneak in when pasting the key
+const GIPHY_ENV_KEY =
+    (process.env.GIPHY_API_KEY || "").trim().replace(/^["']+|["']+$/g, "");
+
 const GIPHY_API_KEY =
-    process.env.GIPHY_API_KEY || "dc6zaTOxFJmzC";
+    GIPHY_ENV_KEY || "dc6zaTOxFJmzC";
 
 const GIPHY_USING_DEMO_KEY =
-    !process.env.GIPHY_API_KEY;
+    !GIPHY_ENV_KEY;
 
 if (GIPHY_USING_DEMO_KEY) {
 
@@ -1133,7 +1137,9 @@ function giphyFailureMessage(status) {
     }
 
     if (status === 401 || status === 403) {
-        return "GIPHY rejected the API key. Check GIPHY_API_KEY.";
+        return GIPHY_USING_DEMO_KEY
+            ? "GIPHY_API_KEY is not set on the server, and the old demo key is rejected."
+            : "GIPHY rejected the API key. Check GIPHY_API_KEY.";
     }
 
     return "GIFs are unavailable right now.";

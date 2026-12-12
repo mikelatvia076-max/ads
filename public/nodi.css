@@ -8571,6 +8571,8 @@ html, body {
 @media (pointer: coarse) {
     .app { height: var(--app-height, 100dvh) !important; min-height: 0 !important; overflow: hidden; }
     .chat-area { min-height: 0; }
-    .chat-header { flex-shrink: 0; }
+    .app.chat-open { position: fixed; left: 0; top: var(--app-top, 0px); }
+    .app.chat-open, .app.chat-open .chat-area { overflow: clip; }
+    .chat-header, .composer { flex-shrink: 0; }
     .messages { min-height: 0; overflow-y: auto; }
 }

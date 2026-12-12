@@ -13222,6 +13222,7 @@ if (micBtn) {
                 );
 
                 if (retried) startRecording(retried);
+                else if (await mediaIsBlockedInBrowser()) offerPhoneRecorder();
 
             }
 
@@ -19177,7 +19178,7 @@ socket.on("joined", () => {
         const list = document.getElementById("messages");
         const atBottom = list && list.scrollHeight - list.scrollTop - list.clientHeight < 120;
         document.documentElement.style.setProperty("--app-height", `${vv.height}px`);
-        window.scrollTo(0, 0); // undo iOS pushing the whole page up
+        document.documentElement.style.setProperty("--app-top", `${vv.offsetTop}px`); // iOS shifts the view
         if (atBottom) list.scrollTop = list.scrollHeight;
     };
 
@@ -19185,3 +19186,29 @@ socket.on("joined", () => {
     vv.addEventListener("scroll", fit);
     fit();
 })();
+
+
+// Mic blocked: let the phone's recorder (or file picker) supply the voice note
+function offerPhoneRecorder() {
+    const input = document.getElementById("fileInput");
+    if (!input) return;
+    const overlay = document.createElement("div");
+    overlay.className = "forgot-modal-overlay";
+    overlay.style.zIndex = "100000";
+    overlay.innerHTML = `
+        <div class="forgot-modal">
+            <h2>Mic is blocked</h2>
+            <p>You can still send a voice note using your phone.</p>
+            <button class="forgot-modal-submit rec-yes">Record on phone</button>
+            <button class="modal-secondary-btn rec-no">Not now</button>
+        </div>`;
+    document.body.appendChild(overlay);
+    overlay.querySelector(".rec-no").addEventListener("click", () => overlay.remove());
+    overlay.querySelector(".rec-yes").addEventListener("click", () => {
+        overlay.remove();
+        input.accept = "audio/*";
+        input.setAttribute("capture", "user");
+        pendingForcedKind = null;
+        input.click();
+    });
+}
