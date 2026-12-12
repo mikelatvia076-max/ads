@@ -410,7 +410,13 @@ Clips play inside the page when tapped (X posts open on X).
             throw new Error("Videos API returned invalid data.");
         }
 
-        const list = data.videos.filter(video => video && safeId(video) && safeUrl(video.url));
+        // Drop anything past its 24h expiry, even on a page left open.
+        const nowMs = Date.now();
+
+        const list = data.videos.filter(video =>
+            video && safeId(video) && safeUrl(video.url) &&
+            !(video.expiresAt && new Date(video.expiresAt).getTime() <= nowMs)
+        );
 
         list.source = data.source || "";
         list.paused = Boolean(data.paused);
@@ -445,7 +451,7 @@ Clips play inside the page when tapped (X posts open on X).
         section.innerHTML = `
             <div class="hs-videos-head">
                 <h3>${esc(title)}</h3>
-                <span class="hs-videos-note">Kenyan TV stations on YouTube · latest videos</span>
+                <span class="hs-videos-note">Posted in the last 24 hours · replaced automatically</span>
             </div>
             <p class="hs-videos-empty">⏳ Loading videos...</p>
         `;

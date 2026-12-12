@@ -1464,6 +1464,10 @@ let universityRumoursCache = {
 };
 
 
+// What the last sweep actually got back (counts or errors per search),
+// shown at /api/university-rumours/status so an empty page has a visible reason.
+let universityRumoursLastSweep = null;
+
 const UNIVERSITY_RUMOURS_CACHE_TIME =
     Number(
         process.env.UPDATE_INTERVAL_MINUTES || 120
@@ -1591,6 +1595,121 @@ async function fetchUniversityNewsSearch(term) {
 
 /*
 =========================================================
+GOOGLE NEWS RSS (no API key, no credits)
+=========================================================
+
+Second source for University Rumours / University Alerts. NewsData's
+/latest endpoint only looks back about 48 hours, and a free key has a
+small daily credit limit, so on a quiet day (or once the credits are
+used up, or if the key is missing on the host) every NewsData search
+returns nothing and both pages stay empty. Google News RSS needs no key
+and covers the last days, so it keeps the pages filled.
+=========================================================
+*/
+
+const GOOGLE_NEWS_SEARCHES = [
+
+    { q: "Kenya university students when:7d", category: "University Rumours" },
+
+    { q: "Kenyan university news when:7d", category: "University Rumours" },
+
+    { q: 'Kenya university strike OR UASU OR "lecturers down tools" when:14d', category: "University Alerts" },
+
+    { q: "Kenya university closure OR closed OR suspended OR protest OR unrest OR reopening when:14d", category: "University Alerts" }
+
+];
+
+function decodeXmlText(value) {
+
+    return String(value || "")
+        .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;|&apos;/g, "'")
+        .replace(/&#(\d+);/g, (m, code) => String.fromCharCode(Number(code)))
+        .replace(/&amp;/g, "&")
+        .trim();
+}
+
+function parseGoogleNewsRss(xml) {
+
+    const items = [];
+    const itemPattern = /<item>([\s\S]*?)<\/item>/g;
+
+    let match;
+
+    while ((match = itemPattern.exec(String(xml || ""))) !== null) {
+
+        const block = match[1];
+
+        const tag = name => {
+
+            const found =
+                new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)</${name}>`).exec(block);
+
+            return found ? decodeXmlText(found[1]) : "";
+        };
+
+        const sourceTag =
+            /<source(?:\s+url="([^"]*)")?[^>]*>([\s\S]*?)<\/source>/.exec(block);
+
+        const sourceName = sourceTag ? decodeXmlText(sourceTag[2]) : "";
+        const sourceUrl = sourceTag && sourceTag[1] ? decodeXmlText(sourceTag[1]) : "";
+
+        let title = tag("title");
+
+        // Google appends " - Source name" to every headline.
+        if (sourceName && title.endsWith(` - ${sourceName}`)) {
+
+            title = title.slice(0, -(sourceName.length + 3)).trim();
+        }
+
+        const link = tag("link");
+
+        if (!title || !link) continue;
+
+        const published = new Date(tag("pubDate"));
+
+        items.push({
+            article_id: tag("guid") || link,
+            title,
+            description: title,
+            link,
+            pubDate: isNaN(published) ? "" : published.toISOString(),
+            source_name: sourceName || "Google News",
+            source_url: sourceUrl,
+            language: "english"
+        });
+    }
+
+    return items;
+}
+
+async function fetchGoogleNewsSearch(query) {
+
+    const response =
+        await fetch(
+            "https://news.google.com/rss/search?q=" +
+            encodeURIComponent(query) +
+            "&hl=en-KE&gl=KE&ceid=KE:en",
+            {
+                signal: AbortSignal.timeout(12000),
+                headers: { "User-Agent": "Mozilla/5.0 (compatible; HigherSpaceConnect/1.0)" }
+            }
+        );
+
+    if (!response.ok) {
+
+        throw new Error(`Google News RSS responded ${response.status}`);
+    }
+
+    return parseGoogleNewsRss(await response.text()).slice(0, 15);
+}
+
+
+/*
+=========================================================
 NORMALIZE NEWS ARTICLE
 =========================================================
 
@@ -1636,6 +1755,22 @@ function pickUniversityCategory(article, category) {
     }
 
     return category;
+}
+
+// Google News results have no search-group guarantee, so a story only
+// stays in "University Alerts" if its own text describes a disruption.
+function pickSweepCategory(article, category, fromRss) {
+
+    if (fromRss && category === "University Alerts") {
+
+        return ALERT_WORDS.test(
+            `${article.title || ""} ${article.description || ""}`
+        )
+            ? "University Alerts"
+            : "University Rumours";
+    }
+
+    return pickUniversityCategory(article, category);
 }
 
 function isUniversityRelated(article) {
@@ -2199,10 +2334,17 @@ async function loadUniversityRumoursFromNewsData() {
         Date.now() -
         universityRumoursCache.updatedAt;
 
+    // An EMPTY result is only cached for 15 minutes (not 0), otherwise
+    // every single page view started a fresh sweep of NewsData calls,
+    // used up the daily credits and kept the pages empty for good.
+    const cacheLimit =
+        universityRumoursCache.articles.length > 0
+            ? UNIVERSITY_RUMOURS_CACHE_TIME
+            : Math.min(UNIVERSITY_RUMOURS_CACHE_TIME, 15 * 60 * 1000);
+
     if (
-        universityRumoursCache.articles.length > 0 &&
-        cacheAge <
-            UNIVERSITY_RUMOURS_CACHE_TIME
+        universityRumoursCache.updatedAt > 0 &&
+        cacheAge < cacheLimit
     ) {
 
         return universityRumoursCache.articles;
@@ -2231,17 +2373,10 @@ async function runUniversityRumoursSweep() {
 
     /*
     ---------------------------------------------
-    CHECK API KEY
+    NEWSDATA_API_KEY is optional now: without it the sweep uses
+    Google News RSS only, instead of failing with nothing shown.
     ---------------------------------------------
     */
-
-    if (!NEWSDATA_API_KEY) {
-
-        throw new Error(
-            "NEWSDATA_API_KEY is not configured."
-        );
-
-    }
 
 
     /*
@@ -2264,8 +2399,22 @@ async function runUniversityRumoursSweep() {
 
     const searchResults = [];
 
+    const sweepReport = {
+        at: new Date().toISOString(),
+        newsdataKeySet: Boolean(NEWSDATA_API_KEY),
+        newsdata: [],
+        googleNews: []
+    };
+
+    if (!NEWSDATA_API_KEY) {
+
+        console.warn(
+            "University rumours: NEWSDATA_API_KEY is not set - using Google News RSS only."
+        );
+    }
+
     for (
-        const { term, category } of UNIVERSITY_RUMOUR_SEARCHES
+        const { term, category } of (NEWSDATA_API_KEY ? UNIVERSITY_RUMOUR_SEARCHES : [])
     ) {
 
         try {
@@ -2279,6 +2428,8 @@ async function runUniversityRumoursSweep() {
                 { results, category }
             );
 
+            sweepReport.newsdata.push({ term, count: results.length });
+
         } catch (error) {
 
             console.error(
@@ -2289,6 +2440,12 @@ async function runUniversityRumoursSweep() {
             searchResults.push(
                 { results: [], category }
             );
+
+            sweepReport.newsdata.push({ term, error: String(error.message).slice(0, 200) });
+
+            // Bad key / out of credits / rate limited: the remaining
+            // searches would fail the same way, so stop spending calls.
+            if (/status (401|402|403|429)/.test(error.message)) break;
         }
 
         await sleep(
@@ -2296,6 +2453,36 @@ async function runUniversityRumoursSweep() {
         );
 
     }
+
+    for (
+        const { q, category } of GOOGLE_NEWS_SEARCHES
+    ) {
+
+        try {
+
+            const results =
+                await fetchGoogleNewsSearch(q);
+
+            searchResults.push(
+                { results, category, fromRss: true }
+            );
+
+            sweepReport.googleNews.push({ q, count: results.length });
+
+        } catch (error) {
+
+            console.error(
+                `Google News search failed: "${q}"`,
+                error.message
+            );
+
+            sweepReport.googleNews.push({ q, error: String(error.message).slice(0, 200) });
+        }
+
+        await sleep(300);
+    }
+
+    universityRumoursLastSweep = sweepReport;
 
     const responses =
         searchResults;
@@ -2318,7 +2505,7 @@ async function runUniversityRumoursSweep() {
 
 
     for (
-        const { results, category } of responses
+        const { results, category, fromRss } of responses
     ) {
 
         if (
@@ -2332,16 +2519,17 @@ async function runUniversityRumoursSweep() {
                     // university-related stories.
                     .filter(
                         article =>
-                            category !== "University Alerts" ||
+                            (category !== "University Alerts" && !fromRss) ||
                             isUniversityRelated(article)
                     )
                     .map(
                         article =>
                             normalizeUniversityRumour(
                                 article,
-                                pickUniversityCategory(
+                                pickSweepCategory(
                                     article,
-                                    category
+                                    category,
+                                    fromRss
                                 )
                             )
                     )
@@ -2362,6 +2550,27 @@ async function runUniversityRumoursSweep() {
         removeDuplicateUniversityRumours(
             articles
         );
+
+    // The same story arrives from NewsData and Google News under
+    // different links, so also drop repeats of the same headline.
+    {
+        const seenTitles = new Set();
+
+        articles = articles.filter(article => {
+
+            const titleKey =
+                String(article.title || "")
+                    .toLowerCase()
+                    .replace(/[^a-z0-9]+/g, " ")
+                    .trim();
+
+            if (titleKey.length < 12) return true;
+            if (seenTitles.has(titleKey)) return false;
+
+            seenTitles.add(titleKey);
+            return true;
+        });
+    }
 
 
     /*
@@ -2427,6 +2636,21 @@ async function runUniversityRumoursSweep() {
         articles
     );
 
+    // Nothing new this round (quota, outage, quiet news day): keep
+    // showing the stories already saved instead of an empty page.
+    if (articles.length === 0) {
+
+        articles =
+            sortUniversityRumours(
+                readArticles().filter(
+                    article =>
+                        NEWSDATA_SWEEP_CATEGORIES.includes(
+                            article.category
+                        )
+                )
+            );
+    }
+
 
     /*
     ---------------------------------------------
@@ -2474,16 +2698,6 @@ own request lands around the same time.
 
 async function runUniversityRumoursAutoUpdate() {
 
-    if (!NEWSDATA_API_KEY) {
-
-        console.warn(
-            "University Rumours auto-update skipped: " +
-            "NEWSDATA_API_KEY is not configured."
-        );
-
-        return;
-    }
-
     try {
 
         console.log(
@@ -2525,28 +2739,6 @@ app.get(
     async (req, res) => {
 
         try {
-
-            /*
-            -----------------------------------------
-            API KEY CHECK
-            -----------------------------------------
-            */
-
-            if (
-                !NEWSDATA_API_KEY
-            ) {
-
-                return res.status(500).json({
-
-                    success: false,
-
-                    error:
-                        "University rumours API is not configured. Add NEWSDATA_API_KEY to your .env file."
-
-                });
-
-            }
-
 
             /*
             -----------------------------------------
@@ -2675,11 +2867,13 @@ const YOUTUBE_STATIONS =
         .map(item => item.trim())
         .filter(Boolean);
 
-// A video disappears this long after it was posted. (Was 24h, which
-// left most pages empty on quiet days; set VIDEO_MAX_AGE_HOURS=24 in
-// .env to go back to a strict 24-hour window.)
+// A video disappears exactly this long after it was posted (24h by
+// default). Expired videos are dropped on every request and by the purge
+// job, and the hourly refresh below loads newer ones in their place.
+// Only set VIDEO_MAX_AGE_HOURS in .env / on the host if you want a
+// different window - a leftover value there overrides this default.
 const VIDEO_MAX_AGE_HOURS =
-    Number(process.env.VIDEO_MAX_AGE_HOURS || 168);
+    Number(process.env.VIDEO_MAX_AGE_HOURS || 24);
 
 // If a page has fewer relevant videos than this, it is topped up with
 // the latest uploads from the TV stations so it is never empty.
@@ -2743,8 +2937,10 @@ const VIDEO_TOPIC_SEARCH = {
     courses: "Kenya university courses KUCCPS"
 };
 
+// Kept in DATA_DIR when one is set, so a redeploy does not throw away the
+// station lookups (100 quota units each) and burn the daily YouTube quota.
 const videoCacheFile =
-    path.join(dataFolder, "youtube-videos.json");
+    path.join(userDataFolder, "youtube-videos.json");
 
 // ---- state -------------------------------------------------------
 
@@ -2861,7 +3057,7 @@ function saveVideoCacheToDisk() {
 
     try {
 
-        fs.mkdirSync(dataFolder, { recursive: true });
+        fs.mkdirSync(path.dirname(videoCacheFile), { recursive: true });
 
         const payload = {
             savedAt: new Date().toISOString(),
@@ -3281,9 +3477,15 @@ async function searchTopicVideos(topic) {
                 }
             }
 
+            // A search that found nothing is retried after 30 minutes,
+            // not after the full cache window, so new videos show up soon.
             topicSearchResults.set(topic, {
                 videos,
-                updatedAt: Date.now()
+                updatedAt:
+                    videos.length
+                        ? Date.now()
+                        : Date.now() - TOPIC_SEARCH_CACHE_MS +
+                          Math.min(TOPIC_SEARCH_CACHE_MS, 30 * 60 * 1000)
             });
 
             videoCacheDirty = true;
@@ -3597,16 +3799,28 @@ loadVideoCacheFromDisk();
 // Sweep expired videos out of memory and disk every 10 minutes.
 setInterval(purgeExpiredVideos, VIDEO_PURGE_INTERVAL_MS).unref?.();
 
-// Warm the cache at startup so the first visitor already sees videos.
-setTimeout(
-    () => {
-        ["all", "helb", "kuccps", "scholarships"].reduce(
-            (chain, topic) => chain.then(() => loadUniversityVideos(topic)).catch(() => {}),
-            Promise.resolve()
-        );
-    },
-    5000
-);
+// Loads fresh videos for the main pages. Called at startup and then every
+// hour, so videos that passed 24h are replaced by newer ones even when
+// nobody is visiting. Topic searches are still cached (they cost 100
+// quota units), so this stays cheap.
+function warmVideoCache(forceStations) {
+
+    if (!YOUTUBE_API_KEY) return Promise.resolve();
+
+    if (forceStations) stationRefreshedAt = 0;
+
+    return ["all", "helb", "kuccps", "scholarships"].reduce(
+        (chain, topic) => chain.then(() => loadUniversityVideos(topic)).catch(() => {}),
+        Promise.resolve()
+    );
+}
+
+setTimeout(() => warmVideoCache(false), 5000);
+
+setInterval(
+    () => warmVideoCache(true),
+    UNIVERSITY_VIDEOS_CACHE_MS
+).unref?.();
 
 
 /*
@@ -3644,10 +3858,18 @@ app.get(
             cacheUpdatedAt:
                 universityRumoursCache.updatedAt || null,
 
+            googleNewsFallback:
+                true,
+
+            lastSweep:
+                universityRumoursLastSweep,
+
             status:
-                NEWSDATA_API_KEY
+                universityRumoursCache.articles.length
                     ? "ready"
-                    : "not-configured"
+                    : NEWSDATA_API_KEY
+                        ? "ready"
+                        : "google-news-only"
 
         });
 
@@ -7567,16 +7789,29 @@ function normalizeCategorySlug(value) {
         .replace(/\s+/g, " ");
 }
 
+// Short menu slugs -> the stored category name (category.html?type=rumours
+// would otherwise never match "University Rumours").
+const CATEGORY_SLUG_ALIASES = {
+    "rumours": "university rumours",
+    "rumors": "university rumours",
+    "university rumors": "university rumours",
+    "alerts": "university alerts"
+};
+
 app.get(
     "/api/content/:category",
     (req, res) => {
 
         try {
 
-            const category =
+            const requestedCategory =
                 normalizeCategorySlug(
                     req.params.category
                 );
+
+            const category =
+                CATEGORY_SLUG_ALIASES[requestedCategory] ||
+                requestedCategory;
 
             const articles =
                 readArticles();
