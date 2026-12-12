@@ -217,6 +217,7 @@ function renderArticle(article) {
         const deadlineDate = new Date(deadline);
         if (!Number.isNaN(deadlineDate.getTime())) {
             deadlineText = deadlineDate.toLocaleDateString("en-KE", {
+                timeZone: "Africa/Nairobi",
                 year: "numeric",
                 month: "long",
                 day: "numeric"
@@ -247,13 +248,14 @@ function renderArticle(article) {
                     ${organization ? `<span>🏢 <strong>${organization}</strong></span>` : ""}
                     ${dateText ? `<span>📅 Published ${dateText}</span>` : ""}
                     ${updatedText ? `<span>🔄 Updated ${escapeHTML(updatedText)}</span>` : ""}
+                    <span>📅 ${deadlineText ? `Expires ${deadlineText}` : "Closing date not stated"}</span>
                     <span>⏱ ${minutes} min read</span>
                 </div>
             </header>
 
             ${dl ? `
                 <div class="callout callout-deadline is-${dl.level}">
-                    <strong>⏰ Application deadline: ${deadlineText}</strong>
+                    <strong>⏰ ${/Alerts|Rumours/.test(article.category) ? "Shown until" : "Application deadline:"} ${deadlineText}</strong>
                     <span class="deadline-chip is-${dl.level}">${dl.label}</span>
                 </div>
             ` : ""}
@@ -296,6 +298,25 @@ function renderArticle(article) {
     `;
 
     setupReadProgress();
+
+    // Remove the article from an open page the moment it expires.
+    if (deadline) {
+        const end = new Date(
+            /^\d{4}-\d{2}-\d{2}$/.test(deadline) ? `${deadline}T23:59:59+03:00` : deadline
+        ).getTime();
+        const wait = end - Date.now() + 500;
+        if (wait > 0 && wait < 2147000000) {
+            setTimeout(() => {
+                container.innerHTML = `
+                    <article class="full-article">
+                        <h1>This has expired</h1>
+                        <p>The closing date for this item has passed.</p>
+                        <button type="button" onclick="location.href='${backHref}'">← Back</button>
+                    </article>
+                `;
+            }, wait);
+        }
+    }
 }
 
 /* Thin reading-progress bar along the top of the page */

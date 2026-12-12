@@ -16,6 +16,7 @@ import { nanoid } from "nanoid";
 import { Server as SocketIOServer } from "socket.io";
 import webpush from "web-push";
 import { registerOpportunitiesRoutes } from "./opportunities.js";
+import { isExpired, withExpiry } from "./expiry.js";
 import { registerUniversityFeedRoutes } from "./university-feed.js";
 
 /*
@@ -2017,7 +2018,7 @@ function pruneExpiredUniversityRumours(
             // (University Alerts) - same rule the site uses when
             // serving articles.
             if (
-                isArticleExpired(
+                isExpired(
                     article,
                     now
                 )
@@ -2754,7 +2755,7 @@ app.get(
                     await loadUniversityRumoursFromNewsData()
                 ).filter(
                     article =>
-                        !isArticleExpired(
+                        !isExpired(
                             article,
                             nowForExpiry
                         )
@@ -2820,8 +2821,9 @@ UNIVERSITY VIDEOS (YouTube Data API v3)  -  UPGRADED
 Feeds GET /api/university-videos (read by university-videos.js).
 
 RULES
-  * Every video lives for exactly VIDEO_MAX_AGE_HOURS (default 24)
-    after it was POSTED on YouTube. After that it is removed:
+  * A video is loaded once, stored on disk and kept for
+    VIDEO_MAX_AGE_HOURS (default 24). YouTube is not asked again for
+    the same list until then. After that it is removed:
       - on every request (never served once expired),
       - by a purge job every 10 minutes (memory + disk),
       - and again when the file is loaded after a restart.
@@ -2829,13 +2831,13 @@ RULES
 
 WHERE VIDEOS COME FROM
   1. TV STATIONS (YOUTUBE_STATIONS)  - latest uploads of each
-     station, read hourly (about 1 quota unit per station).
+     station, read once a day (about 1 quota unit per station).
   2. TOPIC SEARCH - for HELB, KUCCPS, Scholarships, Jobs and the
      other categories, YouTube is searched for videos posted in the
      last 24h by ANY Kenyan channel. This is what fills the HELB /
      KUCCPS / Scholarship pages, because TV stations alone rarely
      post about them. Each topic is searched at most once per
-     TOPIC_SEARCH_CACHE_MINUTES (search costs 100 units).
+     VIDEO_MAX_AGE_HOURS (search costs 100 units).
 
 QUOTA SAFETY
   * Station -> channel lookups (100 units each) are saved to disk, so
@@ -2849,7 +2851,6 @@ QUOTA SAFETY
   YOUTUBE_API_KEY=your key
   YOUTUBE_STATIONS=Citizen TV Kenya,NTV Kenya,KTN News Kenya,K24 TV,TV47 Kenya,KBC Channel 1
   VIDEO_MAX_AGE_HOURS=24                (optional)
-  TOPIC_SEARCH_CACHE_MINUTES=180        (optional)
 
 Diagnostics:  GET /api/university-videos/status
 =========================================================
@@ -2867,11 +2868,8 @@ const YOUTUBE_STATIONS =
         .map(item => item.trim())
         .filter(Boolean);
 
-// A video disappears exactly this long after it was posted (24h by
-// default). Expired videos are dropped on every request and by the purge
-// job, and the hourly refresh below loads newer ones in their place.
-// Only set VIDEO_MAX_AGE_HOURS in .env / on the host if you want a
-// different window - a leftover value there overrides this default.
+// How long a loaded video is stored. Also how often YouTube is asked
+// again, so the daily quota is not used up by reloading.
 const VIDEO_MAX_AGE_HOURS =
     Number(process.env.VIDEO_MAX_AGE_HOURS || 24);
 
@@ -2883,17 +2881,21 @@ const MIN_VIDEOS_PER_PAGE =
 const VIDEO_MAX_AGE_MS =
     VIDEO_MAX_AGE_HOURS * 3600000;
 
-// Station uploads are re-read this often (about 1 unit per station).
+// Station uploads and topic searches are re-read only when the stored
+// copy has expired.
 const UNIVERSITY_VIDEOS_CACHE_MS =
+    VIDEO_MAX_AGE_MS;
+
+// When every station fails or nothing is found, retry after this.
+const UNIVERSITY_VIDEOS_EMPTY_RETRY_MS =
     60 * 60 * 1000;
 
-// When a refresh finds nothing (or fails), retry sooner.
-const UNIVERSITY_VIDEOS_EMPTY_RETRY_MS =
-    10 * 60 * 1000;
-
-// Topic searches cost 100 units each, so they are cached longer.
+// Topic searches cost 100 units each.
 const TOPIC_SEARCH_CACHE_MS =
-    Number(process.env.TOPIC_SEARCH_CACHE_MINUTES || 180) * 60 * 1000;
+    VIDEO_MAX_AGE_MS;
+
+const TOPIC_EMPTY_RETRY_MS =
+    6 * 60 * 60 * 1000;
 
 // How often expired videos are swept out of memory and disk.
 const VIDEO_PURGE_INTERVAL_MS =
@@ -2987,19 +2989,26 @@ function videoKey(video) {
     return `${video.platform}:${video.id}`;
 }
 
-// Is the video still inside its 24-hour window?
-function isFreshVideo(video) {
+// Posted recently enough to be worth loading.
+function isRecentUpload(video) {
 
     const published = new Date(video.published).getTime();
 
     return !isNaN(published) && Date.now() - published < VIDEO_MAX_AGE_MS;
 }
 
+// Still inside its storage window, counted from when it was loaded.
+function isFreshVideo(video) {
+
+    return Date.now() < new Date(videoExpiresAt(video)).getTime();
+}
+
 function videoExpiresAt(video) {
 
-    return new Date(
-        new Date(video.published).getTime() + VIDEO_MAX_AGE_MS
-    ).toISOString();
+    const stored =
+        video.storedAt || new Date(video.published).getTime() || 0;
+
+    return new Date(stored + VIDEO_MAX_AGE_MS).toISOString();
 }
 
 function freshOnly(videos) {
@@ -3033,6 +3042,8 @@ function loadVideoCacheFromDisk() {
             });
         }
 
+        stationRefreshedAt = Number(saved.stationRefreshedAt) || 0;
+
         for (const [topic, entry] of Object.entries(saved.topics || {})) {
 
             topicSearchResults.set(topic, {
@@ -3062,6 +3073,7 @@ function saveVideoCacheToDisk() {
         const payload = {
             savedAt: new Date().toISOString(),
             stations: Object.fromEntries(youtubeStationCache),
+            stationRefreshedAt,
             uploads: Object.fromEntries(stationUploads),
             topics: Object.fromEntries(topicSearchResults)
         };
@@ -3301,6 +3313,7 @@ async function fetchStationUploads(stationName) {
 
         const video = {
             id,
+            storedAt: Date.now(),
             platform: "youtube",
             station: { id: station.id, name: station.name },
             title: decodeVideoText(item.snippet?.title),
@@ -3315,7 +3328,7 @@ async function fetchStationUploads(stationName) {
                 `${item.snippet?.title || ""} ${item.snippet?.description || ""}`
         };
 
-        if (video.title && video.title !== "Private video" && video.title !== "Deleted video" && isFreshVideo(video)) {
+        if (video.title && video.title !== "Private video" && video.title !== "Deleted video" && isRecentUpload(video)) {
 
             fresh.push(video);
         }
@@ -3386,14 +3399,14 @@ async function refreshStationVideos() {
             }
         });
 
-        videoCacheDirty = true;
-        saveVideoCacheToDisk();
-
         // Failed / empty reads are retried sooner.
         stationRefreshedAt =
-            failures === YOUTUBE_STATIONS.length || total === 0
+            failures === YOUTUBE_STATIONS.length || (total === 0 && !allStationVideos().length)
                 ? Date.now() - UNIVERSITY_VIDEOS_CACHE_MS + UNIVERSITY_VIDEOS_EMPTY_RETRY_MS
                 : Date.now();
+
+        videoCacheDirty = true;
+        saveVideoCacheToDisk();
 
     })().finally(() => { stationRefreshPromise = null; });
 
@@ -3446,6 +3459,7 @@ async function searchTopicVideos(topic) {
 
                         return {
                             id,
+                            storedAt: Date.now(),
                             platform: "youtube",
                             station: {
                                 id: item.snippet?.channelId || "",
@@ -3463,7 +3477,7 @@ async function searchTopicVideos(topic) {
                                 `${item.snippet?.title || ""} ${item.snippet?.description || ""}`
                         };
                     })
-                    .filter(video => video.title && isFreshVideo(video));
+                    .filter(video => video.title && isRecentUpload(video));
 
             let videos = [];
 
@@ -3477,15 +3491,15 @@ async function searchTopicVideos(topic) {
                 }
             }
 
-            // A search that found nothing is retried after 30 minutes,
-            // not after the full cache window, so new videos show up soon.
+            // A search that found nothing is retried after 6 hours,
+            // not after the full cache window.
             topicSearchResults.set(topic, {
                 videos,
                 updatedAt:
                     videos.length
                         ? Date.now()
                         : Date.now() - TOPIC_SEARCH_CACHE_MS +
-                          Math.min(TOPIC_SEARCH_CACHE_MS, 30 * 60 * 1000)
+                          Math.min(TOPIC_SEARCH_CACHE_MS, TOPIC_EMPTY_RETRY_MS)
             });
 
             videoCacheDirty = true;
@@ -3497,7 +3511,7 @@ async function searchTopicVideos(topic) {
 
             console.error(`Topic video search failed (${topic}):`, error.message);
 
-            // Keep what we had; try again in 10 minutes, not at once.
+            // Keep what we had; try again in an hour, not at once.
             const old = cached?.videos || [];
 
             topicSearchResults.set(topic, {
@@ -3721,7 +3735,7 @@ app.get(
 );
 
 // Clears a pause and re-reads the stations now (e.g. right after fixing
-// the API key). Allowed once every 2 minutes.
+// the API key). Allowed once an hour, because it uses quota.
 let lastVideoRefreshAt = 0;
 
 app.get(
@@ -3729,9 +3743,9 @@ app.get(
 
     async (req, res) => {
 
-        if (Date.now() - lastVideoRefreshAt < 2 * 60 * 1000) {
+        if (Date.now() - lastVideoRefreshAt < 60 * 60 * 1000) {
 
-            return res.status(429).json({ success: false, error: "Try again in a couple of minutes." });
+            return res.status(429).json({ success: false, error: "Videos can be refreshed once an hour." });
         }
 
         lastVideoRefreshAt = Date.now();
@@ -3799,15 +3813,11 @@ loadVideoCacheFromDisk();
 // Sweep expired videos out of memory and disk every 10 minutes.
 setInterval(purgeExpiredVideos, VIDEO_PURGE_INTERVAL_MS).unref?.();
 
-// Loads fresh videos for the main pages. Called at startup and then every
-// hour, so videos that passed 24h are replaced by newer ones even when
-// nobody is visiting. Topic searches are still cached (they cost 100
-// quota units), so this stays cheap.
-function warmVideoCache(forceStations) {
+// Loads videos for the main pages. Checked at startup and every hour,
+// but YouTube is only called once the stored copy has expired.
+function warmVideoCache() {
 
     if (!YOUTUBE_API_KEY) return Promise.resolve();
-
-    if (forceStations) stationRefreshedAt = 0;
 
     return ["all", "helb", "kuccps", "scholarships"].reduce(
         (chain, topic) => chain.then(() => loadUniversityVideos(topic)).catch(() => {}),
@@ -3815,11 +3825,11 @@ function warmVideoCache(forceStations) {
     );
 }
 
-setTimeout(() => warmVideoCache(false), 5000);
+setTimeout(warmVideoCache, 5000);
 
 setInterval(
-    () => warmVideoCache(true),
-    UNIVERSITY_VIDEOS_CACHE_MS
+    warmVideoCache,
+    60 * 60 * 1000
 ).unref?.();
 
 
@@ -3891,6 +3901,30 @@ Loaded live from Serper.dev (no Groq), saved into articles.json and
 removed when they end. See opportunities.js
 =========================================================
 */
+
+// Internships, Attachments and Competitions: drop closed items and
+// attach the closing date before they are sent.
+app.use("/api/opportunities", (req, res, next) => {
+
+    const send = res.json.bind(res);
+
+    res.json = body => {
+
+        if (Array.isArray(body?.articles)) {
+
+            const articles =
+                body.articles
+                    .filter(article => !isExpired(article))
+                    .map(withExpiry);
+
+            return send({ ...body, articles });
+        }
+
+        return send(body);
+    };
+
+    next();
+});
 
 registerOpportunitiesRoutes(app, { dataFolder, readArticles, writeArticles });
 
@@ -7326,7 +7360,7 @@ function isOnlineVisibleToOthers(userId) {
 READ ARTICLES
 =========================================================
 
-isArticleExpired() and the filter inside readArticles() mean
+isExpired() and the filter inside readArticles() mean
 an article disappears from every API response the instant it
 expires - not just after the next scheduled ai-updater.js
 sweep, which can be up to UPDATE_INTERVAL_MINUTES away. The
@@ -7335,103 +7369,9 @@ physically deletes it (or until pruneExpiredArticlesFile()
 below runs), but nothing expired is ever served in the
 meantime.
 
-An article is considered expired the same way ai-updater.js's
-pruneExpiredArticles() decides it:
-  1. If it has an explicit expiresAt (or legacy "deadline"),
-     that date rules.
-  2. Otherwise, once it's older than its category's fallback
-     max age (FALLBACK_EXPIRY_DAYS below - kept identical to
-     the constant of the same name in ai-updater.js) it counts
-     as expired too. Without this, articles that never get an
-     explicit expiry date from the AI would never expire here,
-     even though the full AI refresh does age them out
-     eventually - this keeps the two in sync at all times, not
-     just once every UPDATE_INTERVAL_MINUTES.
+When an article counts as expired is decided in expiry.js,
+which ai-updater.js uses too.
 */
-
-const FALLBACK_EXPIRY_DAYS = {
-
-    "HELB": 150,
-
-    "KUCCPS": 120,
-
-    "Scholarships": 120,
-
-    "Jobs": 45,
-
-    "University Alerts": 14,
-
-    "Internships": 45,
-
-    "Attachments": 45,
-
-    "Competitions": 60
-};
-
-function isArticleExpired(
-    article,
-    now
-) {
-
-    const explicitExpiry =
-        article.expiresAt ||
-        article.deadline;
-
-    if (explicitExpiry) {
-
-        // A date with no time means "until the end of that day in
-        // Kenya" - same rule as parseExpiry() in ai-updater.js.
-        const expiry =
-            new Date(
-                /^\d{4}-\d{2}-\d{2}$/.test(String(explicitExpiry))
-                    ? `${explicitExpiry}T23:59:59+03:00`
-                    : explicitExpiry
-            );
-
-        // An unreadable date falls through to the age rule below.
-        if (!isNaN(expiry)) {
-
-            return expiry < now;
-        }
-    }
-
-    const fallbackDays =
-        FALLBACK_EXPIRY_DAYS[
-            article.category
-        ];
-
-    if (!fallbackDays) {
-
-        return false;
-    }
-
-    const reference =
-        article.date ||
-        article.updated ||
-        article.lastChecked ||
-        article.publishedDate ||
-        article.updatedAt;
-
-    if (!reference) {
-
-        return false;
-    }
-
-    const referenceDate =
-        new Date(reference);
-
-    if (isNaN(referenceDate)) {
-
-        return false;
-    }
-
-    const ageInDays =
-        (now - referenceDate) /
-        (1000 * 60 * 60 * 24);
-
-    return ageInDays > fallbackDays;
-}
-
 
 // How often the cheap, AI-free expiry sweep below runs. Separate
 // from UPDATE_INTERVAL_MINUTES (which paces the expensive AI
@@ -7439,7 +7379,7 @@ function isArticleExpired(
 // AI provider or its rate limits.
 const EXPIRY_SWEEP_INTERVAL_MINUTES =
     Number(
-        process.env.EXPIRY_SWEEP_INTERVAL_MINUTES || 5
+        process.env.EXPIRY_SWEEP_INTERVAL_MINUTES || 1
     );
 
 function pruneExpiredArticlesFile() {
@@ -7482,7 +7422,7 @@ function pruneExpiredArticlesFile() {
         const kept =
             data.filter(
                 article =>
-                    !isArticleExpired(
+                    !isExpired(
                         article,
                         now
                     )
@@ -7557,13 +7497,15 @@ function readArticles() {
         const now =
             new Date();
 
-        return data.filter(
-            article =>
-                !isArticleExpired(
-                    article,
-                    now
-                )
-        );
+        return data
+            .filter(
+                article =>
+                    !isExpired(
+                        article,
+                        now
+                    )
+            )
+            .map(withExpiry);
 
     } catch (error) {
 

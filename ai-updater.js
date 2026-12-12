@@ -6,6 +6,7 @@ import crypto from "crypto";
 import OpenAI from "openai";
 import Groq from "groq-sdk";
 import { fileURLToPath } from "url";
+import { isExpired } from "./expiry.js";
 
 // Gemini's API is OpenAI-compatible, so it's used through the same
 // "openai" SDK package pointed at Gemini's base URL instead of a
@@ -197,13 +198,13 @@ function sleep(ms) {
 
 
 // ========================================
-// EXPIRY FALLBACKS (days)
+// INTAKE AGE LIMIT (days)
 // ========================================
-// If the AI doesn't return an explicit expiryDate for an item (or it's
-// clearly evergreen/unknown), articles fall back to a category-based
-// maximum age so old, stale entries still get cleaned up automatically.
+// Only used to skip OLD posts with no closing date when first found,
+// so years-old pages are not added. It never removes stored items -
+// removal is decided by expiry.js.
 
-const FALLBACK_EXPIRY_DAYS = {
+const MAX_INTAKE_AGE_DAYS = {
 
     "HELB": 150,
 
@@ -213,13 +214,7 @@ const FALLBACK_EXPIRY_DAYS = {
 
     "Jobs": 45,
 
-    "University Alerts": 14,
-
-    "Internships": 45,
-
-    "Attachments": 45,
-
-    "Competitions": 60
+    "University Alerts": 14
 };
 
 const sourcesFile =
@@ -501,122 +496,26 @@ function saveArticles(
 
 
 // ========================================
-// EXPIRE OLD / OUTDATED ARTICLES
+// REMOVE EXPIRED ARTICLES
 // ========================================
-// An article is removed once it passes its expiresAt date (an explicit
-// deadline/reopening date the AI extracted from the official source),
-// or — if no such date was ever given — once it's older than the
-// category's fallback maximum age. Articles with neither an expiresAt
-// nor a determinable age (e.g. missing "date") are kept, since we
-// can't safely judge them as stale.
-
-// A date with no time ("2026-12-12") means "until the end of that day
-// in Kenya", not midnight UTC (3am Nairobi) as it starts.
-function parseExpiry(value) {
-
-    return new Date(
-        /^\d{4}-\d{2}-\d{2}$/.test(String(value))
-            ? `${value}T23:59:59+03:00`
-            : value
-    );
-}
-
+// The rule itself is in expiry.js.
 
 function pruneExpiredArticles(
     articles
 ) {
 
-    const now =
-        new Date();
-
     return articles.filter(
         article => {
 
-            // Older articles were written by a previous version of
-            // this script and use "deadline" instead of "expiresAt".
-            // Without this fallback those articles never match the
-            // check below and are treated as if they never expire.
-            const explicitExpiry =
-                article.expiresAt ||
-                article.deadline;
-
-            if (explicitExpiry) {
-
-                const expiry =
-                    parseExpiry(
-                        explicitExpiry
-                    );
-
-                if (
-                    !isNaN(expiry) &&
-                    expiry < now
-                ) {
-
-                    console.log(
-                        `EXPIRED (explicit date): ${article.title}`
-                    );
-
-                    return false;
-                }
-
-                if (!isNaN(expiry)) {
-
-                    return true;
-                }
-            }
-
-
-            const fallbackDays =
-                FALLBACK_EXPIRY_DAYS[
-                    article.category
-                ];
-
-            if (!fallbackDays) {
-
+            if (!isExpired(article)) {
                 return true;
             }
 
-            // Same legacy-schema issue as above: older articles use
-            // "publishedDate"/"updatedAt" instead of "date"/"updated"/
-            // "lastChecked". Falling back through both sets of names
-            // means age-based expiry actually applies to them too.
-            const reference =
-                article.date ||
-                article.updated ||
-                article.lastChecked ||
-                article.publishedDate ||
-                article.updatedAt;
+            console.log(
+                `EXPIRED: ${article.title}`
+            );
 
-            if (!reference) {
-
-                return true;
-            }
-
-            const referenceDate =
-                new Date(reference);
-
-            if (isNaN(referenceDate)) {
-
-                return true;
-            }
-
-            const ageMs =
-                now - referenceDate;
-
-            const ageDays =
-                ageMs /
-                (1000 * 60 * 60 * 24);
-
-            if (ageDays > fallbackDays) {
-
-                console.log(
-                    `EXPIRED (age > ${fallbackDays}d): ${article.title}`
-                );
-
-                return false;
-            }
-
-            return true;
+            return false;
         }
     );
 }
@@ -2849,17 +2748,23 @@ async function processSource(
         }
 
 
-        // Don't spend an AI call writing something that is already
-        // expired and would be deleted at the end of the run.
-        const maxAgeDays =
-            FALLBACK_EXPIRY_DAYS[config.category];
+        // Don't spend an AI call writing something that has already
+        // closed and would be removed at the end of the run.
+        const closed =
+            isExpired({
+                category: config.category,
+                title: item.title,
+                content: (item.facts || []).join("\n"),
+                expiresAt: item.expiryDate,
+                publishedDate: item.publishedDate
+            });
 
         const alreadyExpired =
-            item.expiryDate
-                ? parseExpiry(item.expiryDate) < new Date()
-                : Boolean(item.publishedDate) &&
-                  (Date.now() - new Date(item.publishedDate)) /
-                      86400000 > maxAgeDays;
+            closed ||
+            (!item.expiryDate &&
+                Boolean(item.publishedDate) &&
+                (Date.now() - new Date(item.publishedDate)) /
+                    86400000 > MAX_INTAKE_AGE_DAYS[config.category]);
 
         if (alreadyExpired) {
 

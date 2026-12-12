@@ -775,6 +775,42 @@ RENDER ARTICLES
 =========================================================
 */
 
+// Closing date of an item. A date with no time lasts until the end of
+// that day in Kenya.
+function expiryOf(article) {
+    const value = article.expiresAt || article.deadline;
+    if (!value) return null;
+    const date = new Date(
+        /^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T23:59:59+03:00` : value
+    );
+    return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function expiryLabel(article) {
+    const date = expiryOf(article);
+    if (!date) {
+        return article.externalLink && !OPPORTUNITY_TYPES.includes(getCategoryFromURL())
+            ? ""
+            : "📅 Closing date not stated";
+    }
+    const text = date.toLocaleDateString("en-KE", {
+        year: "numeric", month: "short", day: "numeric", timeZone: "Africa/Nairobi"
+    });
+    return `📅 Expires ${text}`;
+}
+
+let expiryTimer = null;
+
+// Re-draws the list the moment the next item expires, so an open page
+// drops it without a reload.
+function scheduleExpiry(articles) {
+    clearTimeout(expiryTimer);
+    const times = articles.map(expiryOf).filter(Boolean).map(date => date.getTime());
+    if (!times.length) return;
+    const wait = Math.min(Math.max(Math.min(...times) - Date.now() + 500, 500), 2147000000);
+    expiryTimer = setTimeout(() => renderArticles(articles), wait);
+}
+
 function renderArticles(articles) {
 
     const container = $("articlesList");
@@ -783,7 +819,17 @@ function renderArticles(articles) {
 
     hsInjectMediaStyles();
 
+    if (Array.isArray(articles)) {
+        articles = articles.filter(article => {
+            const date = expiryOf(article);
+            return !date || date.getTime() > Date.now();
+        });
+        scheduleExpiry(articles);
+    }
+
     if (!Array.isArray(articles) || articles.length === 0) {
+        const emptyCount = $("resultCount");
+        if (emptyCount) emptyCount.textContent = "";
         container.innerHTML = `
             <div class="calculator-result">
                 <h3>
@@ -836,10 +882,8 @@ function renderArticles(articles) {
             }
         }
 
-        const dl = HS_deadlineInfo(article.deadline);
-        const deadlineDate = dl
-            ? dl.date.toLocaleDateString("en-KE", { year: "numeric", month: "short", day: "numeric" })
-            : "";
+        const dl = HS_deadlineInfo(article.expiresAt || article.deadline);
+        const expiryText = expiryLabel(article);
 
         return `
             <article class="article" data-cat="${catKey}">
@@ -866,7 +910,7 @@ function renderArticles(articles) {
                         <div class="card-meta">
                             ${organization ? `<span>🏢 ${organization}</span>` : ""}
                             ${formattedDate ? `<span>🔄 ${formattedDate}</span>` : ""}
-                            ${deadlineDate ? `<span>📅 Deadline ${deadlineDate}</span>` : ""}
+                            ${expiryText ? `<span>${expiryText}</span>` : ""}
                         </div>
 
                         <div class="card-foot">

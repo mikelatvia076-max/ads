@@ -128,3 +128,132 @@ if ("serviceWorker" in navigator) {
     }
 
 })();
+// ============================================================
+// INSTALL BANNER
+// Shown at the top until the app is installed. Closing it hides
+// it for 24 hours.
+// ============================================================
+
+(function () {
+
+    const HIDE_MS = 24 * 60 * 60 * 1000;
+
+    const read = key => {
+        try { return localStorage.getItem(key); } catch { return null; }
+    };
+    const write = (key, value) => {
+        try {
+            if (value === null) localStorage.removeItem(key);
+            else localStorage.setItem(key, value);
+        } catch { /* private mode: banner just comes back */ }
+    };
+
+    const standalone =
+        window.matchMedia("(display-mode: standalone)").matches ||
+        window.navigator.standalone === true;
+
+    if (standalone) {
+        write("hsInstalled", "1");
+        return;
+    }
+
+    const isIOS =
+        /iphone|ipad|ipod/i.test(navigator.userAgent) ||
+        (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
+    let installPrompt = null;
+    let banner = null;
+
+    // Must be listened for immediately: Chrome fires it early.
+    window.addEventListener("beforeinstallprompt", event => {
+        event.preventDefault();
+        installPrompt = event;
+        // Chrome only offers this when the app is NOT installed.
+        write("hsInstalled", null);
+        show();
+    });
+
+    window.addEventListener("appinstalled", () => {
+        write("hsInstalled", "1");
+        remove();
+    });
+
+    function remove() {
+        if (banner) {
+            banner.remove();
+            document.body.style.paddingTop = "";
+        }
+        banner = null;
+    }
+
+    function show() {
+        if (banner || !document.body) return;
+        if (read("hsInstalled")) return;
+        if (Date.now() - Number(read("hsInstallClosedAt") || 0) < HIDE_MS) return;
+
+        banner = document.createElement("div");
+        banner.setAttribute("role", "region");
+        banner.setAttribute("aria-label", "Install app");
+        banner.style.cssText =
+            "position:fixed;top:0;left:0;right:0;z-index:1999999;display:flex;" +
+            "align-items:center;gap:10px;padding:10px 12px;" +
+            "padding-top:calc(10px + env(safe-area-inset-top));" +
+            "background:#0b7d5b;color:#fff;font:14px/1.4 system-ui,sans-serif;" +
+            "box-shadow:0 4px 14px rgba(0,0,0,.3);";
+
+        const text = document.createElement("span");
+        text.style.cssText = "flex:1;min-width:0;";
+        text.textContent = "📲 Install HigherSpace Connect on your device";
+
+        const install = document.createElement("button");
+        install.type = "button";
+        install.textContent = "Install";
+        install.style.cssText =
+            "flex:none;width:auto;margin:0;border:0;border-radius:50px;padding:8px 18px;" +
+            "background:#f2a900;color:#063b8f;font-weight:700;cursor:pointer;";
+
+        const close = document.createElement("button");
+        close.type = "button";
+        close.textContent = "✕";
+        close.setAttribute("aria-label", "Close");
+        close.style.cssText =
+            "flex:none;width:auto;margin:0;border:0;padding:6px 8px;" +
+            "background:transparent;color:#fff;font-size:16px;cursor:pointer;";
+
+        install.addEventListener("click", async () => {
+            if (installPrompt) {
+                const prompt = installPrompt;
+                installPrompt = null;
+                prompt.prompt();
+                const choice = await prompt.userChoice;
+                if (choice.outcome === "accepted") remove();
+                return;
+            }
+            // No one-tap install in this browser: say how to do it.
+            text.textContent = isIOS
+                ? "Tap the Share button, then \"Add to Home Screen\"."
+                : "Open the browser menu (⋮), then \"Install app\" or \"Add to Home screen\".";
+            install.remove();
+        });
+
+        close.addEventListener("click", () => {
+            write("hsInstallClosedAt", String(Date.now()));
+            remove();
+        });
+
+        banner.append(text, install, close);
+        document.body.appendChild(banner);
+        // Push the page down so the banner does not cover the menu.
+        document.body.style.paddingTop = `${banner.offsetHeight}px`;
+    }
+
+    // Give Chrome a moment to send its prompt before showing.
+    const start = () => setTimeout(show, 1500);
+
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", start);
+    } else {
+        start();
+    }
+
+})();
