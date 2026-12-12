@@ -3716,6 +3716,30 @@ function isSafeAvatarUrl(url) {
     );
 }
 
+// ---------------------------------------------------------
+// FRIEND REQUESTS TO PEOPLE WHO ARE OFFLINE
+// Find Friends can now list every registered account, so a request
+// may be sent to someone who is not connected. It is saved here and
+// delivered the moment that person joins. (Saved to disk so it
+// survives a server restart.)
+// ---------------------------------------------------------
+const pendingFriendRequestsFile =
+    path.join(dataFolder, "pending-friend-requests.json");
+function readPendingFriendRequests() {
+    try {
+        return JSON.parse(fs.readFileSync(pendingFriendRequestsFile, "utf8")) || {};
+    } catch (e) {
+        return {};
+    }
+}
+function writePendingFriendRequests(store) {
+    try {
+        fs.mkdirSync(dataFolder, { recursive: true });
+        fs.writeFileSync(pendingFriendRequestsFile, JSON.stringify(store));
+    } catch (e) {
+        console.error("Could not save pending friend requests:", e.message);
+    }
+}
 // Sends each connected socket its own view of who's online: users
 // who've hidden their online status (Settings > Privacy > Last seen
 // and online) are left out of everyone else's list, the same way
@@ -3982,6 +4006,18 @@ io.on("connection", (socket) => {
         }
 
         broadcastChatUserList();
+        // friend requests sent while this person was offline
+        const queuedRequests = readPendingFriendRequests();
+        if (queuedRequests[chatUserId]) {
+            const waiting = queuedRequests[chatUserId];
+            delete queuedRequests[chatUserId];
+            writePendingFriendRequests(queuedRequests);
+            setTimeout(() => {
+                Object.entries(waiting).forEach(([fromId, fromName]) => {
+                    socket.emit("friend-request", { fromId, fromName });
+                });
+            }, 1500);
+        }
         socket.broadcast.emit(
             "system-message",
             `${safeName} joined the chat`
@@ -4837,12 +4873,51 @@ io.on("connection", (socket) => {
     // ------------------------------------------------------
 
     socket.on("friend-request", ({ toId } = {}) => {
-
         if (!toId || !chatUserId) return;
-
+        toId = String(toId).toLowerCase();
+        if (toId === chatUserId) return;
+        if (!onlineChatUsers.has(toId)) {
+            // not connected right now: keep it until they join
+            const store = readPendingFriendRequests();
+            store[toId] = store[toId] || {};
+            store[toId][chatUserId] = socket.data.name;
+            writePendingFriendRequests(store);
+        }
         io.to(toId).emit("friend-request", {
             fromId: chatUserId,
             fromName: socket.data.name
+        });
+    });
+    // Find Friends: search EVERY registered account (online or not).
+    // Empty search = the most recently active/registered people.
+    socket.on("find-people", ({ query } = {}) => {
+        if (!chatUserId) return;
+        const q = String(query || "").trim().toLowerCase().slice(0, 40);
+        const digits = q.replace(/\D/g, "");
+        const registry = readUsersRegistry();
+        const people = [];
+        Object.entries(registry).forEach(([phoneKey, entry]) => {
+            if (!entry || !entry.name) return;
+            const id = String(entry.name).toLowerCase();
+            if (id === chatUserId) return;
+            const nameHit = q && id.includes(q);
+            const phoneHit = digits.length >= 4 && String(phoneKey).replace(/\D/g, "").includes(digits);
+            if (q && !nameHit && !phoneHit) return;
+            const live = onlineChatUsers.get(id);
+            people.push({
+                id,
+                name: entry.name,
+                // a phone number is only returned when the searcher typed it
+                phone: phoneHit ? phoneKey : null,
+                avatar: live ? live.avatar || null : null,
+                online: !!live && isOnlineVisibleToOthers(id),
+                at: entry.updatedAt || 0
+            });
+        });
+        people.sort((a, b) => (b.online - a.online) || (b.at - a.at));
+        socket.emit("people-results", {
+            query: q,
+            people: people.slice(0, 40).map(({ at, ...person }) => person)
         });
     });
 

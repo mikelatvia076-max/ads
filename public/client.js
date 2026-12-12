@@ -3976,15 +3976,11 @@ function closeFindFriendPanel() {
 
 
     if (allUsersList) {
-
         allUsersList.innerHTML =
             "";
-
     }
-
+    directoryPeople = [];
 }
-
-
 // ============================================================
 // FIND FRIEND - OPEN
 // ============================================================
@@ -4021,10 +4017,8 @@ function openFindFriendPanel() {
 
 
     renderAllUsers();
-
+    socket.emit("find-people", { query: "" });
 }
-
-
 // ============================================================
 // FIND FRIEND BUTTON
 // ============================================================
@@ -4194,27 +4188,48 @@ document.addEventListener(
 // FIND FRIEND - ALL PEOPLE
 // ============================================================
 
+// People from ALL registered accounts (online or offline), fetched
+// from the server so Find Friends is not limited to who is online.
+let directoryPeople = [];
+let directoryTimer = null;
+
+function requestDirectory(searchText) {
+    clearTimeout(directoryTimer);
+    directoryTimer = setTimeout(() => {
+        socket.emit("find-people", { query: String(searchText || "").trim() });
+    }, 250);
+}
+
+socket.on("people-results", ({ people } = {}) => {
+    directoryPeople = Array.isArray(people) ? people : [];
+    if (
+        findFriendPanel &&
+        !findFriendPanel.classList.contains("hidden") &&
+        findFriendPanel.style.display !== "none"
+    ) {
+        renderAllUsers(friendSearchInput ? friendSearchInput.value : "");
+    }
+});
+
 function renderAllUsers(
     searchText = ""
 ) {
-
     if (!allUsersList) return;
-
-
     allUsersList.innerHTML =
         "";
-
-
     const search =
         searchText
             .trim()
             .toLowerCase();
-
-
+    // online people first, then everyone else the server found
+    const merged = new Map();
+    Object.values(usersOnline).forEach(u => merged.set(u.id, { ...u, online: true }));
+    directoryPeople.forEach(u => {
+        if (me && u.id === me.id) return;
+        if (!merged.has(u.id)) merged.set(u.id, { ...u, online: !!u.online });
+    });
     const people =
-        Object.values(
-            usersOnline
-        )
+        Array.from(merged.values())
         .filter(
             (user) => {
 
@@ -4278,23 +4293,16 @@ function renderAllUsers(
                         user.avatar
                     )}
 
-                    <span class="friend-online-dot"></span>
-
+                    ${user.online ? '<span class="friend-online-dot"></span>' : ""}
                 </div>
-
-
                 <div class="friend-details">
-
                     <strong class="friend-name">
-
                         ${escapeHtml(
                             user.name
                         )}
-
                     </strong>
-
-                    <span class="friend-status online">
-                        Online${user.phone ? ` · ${escapeHtml(formatPhoneDisplay(user.phone))}` : ""}
+                    <span class="friend-status ${user.online ? "online" : "offline"}">
+                        ${user.online ? "Online" : "Offline"}${user.phone ? ` · ${escapeHtml(formatPhoneDisplay(user.phone))}` : ""}
                     </span>
 
                 </div>
@@ -4529,11 +4537,12 @@ if (friendSearchInput) {
     friendSearchInput.addEventListener(
         "input",
         () => {
-
             renderAllUsers(
                 friendSearchInput.value
             );
-
+            requestDirectory(
+                friendSearchInput.value
+            );
         }
     );
 
@@ -6050,90 +6059,128 @@ function handleDeviceLinkDecoded(decodedText, confirmEvent) {
     socket.emit(confirmEvent, { code });
 }
 
-async function openDeviceLinkScanner(confirmEvent, { title }) {
-
-    if (!deviceLinkScanModal || !window.Html5Qrcode) {
-        showNiceAlert(
-            "Scanning isn't available on this device or browser.",
-            { title: "Can't scan", icon: "fa-camera" }
-        );
-        return;
-    }
-
-    // a leftover scanner from an earlier open would fight the new one
-    stopDeviceLinkScanner();
-
-    if (deviceLinkScanTitle) deviceLinkScanTitle.textContent = title;
-
-    if (deviceLinkScanStatus) {
-        deviceLinkScanStatus.textContent = "Starting camera\u2026";
-        deviceLinkScanStatus.classList.remove("error");
-    }
-
-    deviceLinkScanModal.classList.remove("hidden");
-    deviceLinkScanBusy = false;
-
-    deviceLinkScanConfirmEvent = confirmEvent;
-
-    // 1) make sure the camera is actually allowed - if it isn't, pop
-    // the same "Allow" prompt used for calls instead of failing quietly
-    if (mediaDevicesAvailable()) {
-
-        const askCamera = () => navigator.mediaDevices.getUserMedia({ video: true });
-
-        let permStream = null;
-
-        try {
-            permStream = await askCamera();
-        } catch (err) {
-            permStream = await promptUnblockMedia(askCamera);
-        }
-
-        if (permStream) {
-            permStream.getTracks().forEach(t => t.stop());
-        } else {
-            if (deviceLinkScanStatus) {
-                deviceLinkScanStatus.textContent =
-                    "Camera is off. Use \"Scan from a photo\" below instead.";
-                deviceLinkScanStatus.classList.add("error");
-            }
-            return;
-        }
-
-    }
-
-    // the modal may have been closed while the prompt was up
-    if (deviceLinkScanModal.classList.contains("hidden")) return;
-
-    // 2) start the live scan - rear camera first, any camera as a fallback
-    const scanner = new Html5Qrcode("deviceLinkScanReader");
-    deviceLinkScanner = scanner;
-
-    const onDecoded = (decodedText) => handleDeviceLinkDecoded(decodedText, confirmEvent);
-    const config = { fps: 10, qrbox: 220 };
-    const ignore = () => {}; // fires on every frame with nothing found
-
-    try {
-        await scanner.start({ facingMode: "environment" }, config, onDecoded, ignore);
-    } catch (firstErr) {
-        try {
-            await scanner.start({ facingMode: "user" }, config, onDecoded, ignore);
-        } catch (secondErr) {
-            deviceLinkScanner = null;
-            if (deviceLinkScanStatus) {
-                deviceLinkScanStatus.textContent =
-                    "Couldn't start the camera. Use \"Scan from a photo\" below instead.";
-                deviceLinkScanStatus.classList.add("error");
-            }
-            return;
-        }
-    }
-
-    if (deviceLinkScanStatus) {
-        deviceLinkScanStatus.textContent = "Point your camera at the QR code.";
-    }
+// html5-qrcode normally comes from cdnjs (see nodi.html). If that file
+// was blocked or failed to load, try a second host before giving up.
+function ensureQrScannerLibrary() {
+    if (window.Html5Qrcode) return Promise.resolve(true);
+    return new Promise((resolve) => {
+        const script = document.createElement("script");
+        script.src = "https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js";
+        script.onload = () => resolve(Boolean(window.Html5Qrcode));
+        script.onerror = () => resolve(false);
+        document.head.appendChild(script);
+    });
 }
 
+// Turns a camera error into something the person can act on.
+function describeCameraError(err) {
+    const name = err && err.name ? err.name : "";
+    const text = String((err && err.message) || err || "");
+    if (name === "NotAllowedError" || name === "PermissionDeniedError" || /permission|denied/i.test(text)) {
+        return "Camera permission is blocked. Tap the lock icon next to the web address, set Camera to Allow, then reopen this. Or use \"Scan from a photo\" below.";
+    }
+    if (name === "NotFoundError" || name === "OverconstrainedError" || /no camera|not found/i.test(text)) {
+        return "No camera was found on this device. Use \"Scan from a photo\" below.";
+    }
+    if (name === "NotReadableError" || /could not start video source|in use/i.test(text)) {
+        return "The camera is being used by another app. Close it and try again, or use \"Scan from a photo\" below.";
+    }
+    return "Couldn't start the camera. Use \"Scan from a photo\" below instead.";
+}
+
+async function openDeviceLinkScanner(confirmEvent, { title }) {
+    if (!deviceLinkScanModal) return;
+    const setStatus = (message, isError) => {
+        if (!deviceLinkScanStatus) return;
+        deviceLinkScanStatus.textContent = message;
+        deviceLinkScanStatus.classList.toggle("error", Boolean(isError));
+    };
+    // a leftover scanner from an earlier open would fight the new one
+    stopDeviceLinkScanner();
+    if (deviceLinkScanTitle) deviceLinkScanTitle.textContent = title;
+    setStatus("Starting camera\u2026", false);
+    deviceLinkScanModal.classList.remove("hidden");
+    deviceLinkScanBusy = false;
+    deviceLinkScanConfirmEvent = confirmEvent;
+    // 1) the scanner library
+    if (!(await ensureQrScannerLibrary())) {
+        setStatus("The scanner couldn't load. Check your connection and reload the page, or use \"Scan from a photo\".", true);
+        return;
+    }
+    // 2) the camera needs a secure page (https) and a real browser
+    if (window.isSecureContext === false || !mediaDevicesAvailable()) {
+        setStatus("This page can't use the camera here. Open the site in Chrome or Safari over https, or use \"Scan from a photo\" below.", true);
+        return;
+    }
+    if (/FBAN|FBAV|Instagram|WhatsApp|TikTok|Line\/|MicroMessenger/i.test(navigator.userAgent)) {
+        setStatus("This in-app browser blocks the camera. Open the site in Chrome or Safari, or use \"Scan from a photo\" below.", true);
+        return;
+    }
+    // let the modal lay out first - the scanner needs a visible box
+    await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 150)));
+    // the modal may have been closed in the meantime
+    if (deviceLinkScanModal.classList.contains("hidden")) return;
+    // 3) start the live scan straight away. The browser shows its own
+    // camera prompt; opening and closing a test stream first made some
+    // phones refuse the real start ("camera in use").
+    const onDecoded = (decodedText) => handleDeviceLinkDecoded(decodedText, confirmEvent);
+    const ignore = () => {}; // fires on every frame with nothing found
+    const boxSize = Math.max(160, Math.min(240, Math.floor(
+        (deviceLinkScanModal.querySelector(".device-link-scan-reader") || deviceLinkScanModal).clientWidth * 0.7
+    ) || 220));
+    const config = { fps: 10, qrbox: { width: boxSize, height: boxSize } };
+    const attempts = [
+        { facingMode: { ideal: "environment" } },
+        { facingMode: "user" }
+    ];
+    let lastError = null;
+    let started = false;
+    for (let round = 0; round < 2 && !started; round++) {
+        for (const cameraConfig of attempts) {
+            if (deviceLinkScanModal.classList.contains("hidden")) return;
+            const scanner = new Html5Qrcode("deviceLinkScanReader");
+            deviceLinkScanner = scanner;
+            try {
+                await scanner.start(cameraConfig, config, onDecoded, ignore);
+                started = true;
+                break;
+            } catch (err) {
+                lastError = err;
+                try { scanner.clear(); } catch (e) {}
+                deviceLinkScanner = null;
+                // a blocked permission won't change by retrying
+                if (err && (err.name === "NotAllowedError" || /permission|denied/i.test(String(err.message || err)))) {
+                    round = 2;
+                    break;
+                }
+            }
+        }
+        // some phones need a moment to release the camera
+        if (!started && round < 1) await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    // last resort: pick a camera by id (prefer the back one)
+    if (!started && !(lastError && lastError.name === "NotAllowedError")) {
+        try {
+            const cameras = await Html5Qrcode.getCameras();
+            if (cameras && cameras.length) {
+                const back = cameras.find(c => /back|rear|environment/i.test(c.label || "")) || cameras[cameras.length - 1];
+                const scanner = new Html5Qrcode("deviceLinkScanReader");
+                deviceLinkScanner = scanner;
+                await scanner.start(back.id, config, onDecoded, ignore);
+                started = true;
+            }
+        } catch (err) {
+            lastError = err;
+            deviceLinkScanner = null;
+        }
+    }
+    if (!started) {
+        console.warn("QR scanner camera error:", lastError);
+        setStatus(describeCameraError(lastError), true);
+        return;
+    }
+    setStatus("Point your camera at the QR code.", false);
+}
 let deviceLinkScanConfirmEvent = null;
 
 // Fallback that needs no live camera permission at all: on a phone the
