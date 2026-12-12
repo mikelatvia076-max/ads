@@ -2675,9 +2675,16 @@ const YOUTUBE_STATIONS =
         .map(item => item.trim())
         .filter(Boolean);
 
-// A video disappears this long after it was posted.
+// A video disappears this long after it was posted. (Was 24h, which
+// left most pages empty on quiet days; set VIDEO_MAX_AGE_HOURS=24 in
+// .env to go back to a strict 24-hour window.)
 const VIDEO_MAX_AGE_HOURS =
-    Number(process.env.VIDEO_MAX_AGE_HOURS || 24);
+    Number(process.env.VIDEO_MAX_AGE_HOURS || 168);
+
+// If a page has fewer relevant videos than this, it is topped up with
+// the latest uploads from the TV stations so it is never empty.
+const MIN_VIDEOS_PER_PAGE =
+    Number(process.env.MIN_VIDEOS_PER_PAGE || 12);
 
 const VIDEO_MAX_AGE_MS =
     VIDEO_MAX_AGE_HOURS * 3600000;
@@ -2949,10 +2956,19 @@ async function youtubeApi(endpoint, params) {
             response.status === 400 && /key/i.test(message)
         ) {
 
-            youtubeBlockedUntil = Date.now() + YOUTUBE_BACKOFF_MS;
+            const quotaProblem =
+                /quota|limit/i.test(`${reason} ${message}`);
+
+            // Quota used up -> wait an hour. Any other 403 (key
+            // restricted, API not enabled, one odd request) -> only
+            // 5 minutes, so one bad call can't switch videos off.
+            const wait =
+                quotaProblem ? YOUTUBE_BACKOFF_MS : 5 * 60 * 1000;
+
+            youtubeBlockedUntil = Date.now() + wait;
             youtubeLastError = `${reason || response.status}: ${message}`.slice(0, 200);
 
-            console.error(`YouTube API blocked for 1h -> ${youtubeLastError}`);
+            console.error(`YouTube API paused for ${Math.round(wait / 60000)} min -> ${youtubeLastError}`);
         }
 
         throw new Error(message);
@@ -3111,7 +3127,16 @@ async function fetchStationUploads(stationName) {
 
     if (!fresh.length) return [];
 
-    return keepPlayable(fresh);
+    try {
+
+        return await keepPlayable(fresh);
+
+    } catch (error) {
+
+        console.error("Embeddable check failed, keeping videos anyway:", error.message);
+
+        return fresh;
+    }
 }
 
 /*
@@ -3244,8 +3269,17 @@ async function searchTopicVideos(topic) {
                     })
                     .filter(video => video.title && isFreshVideo(video));
 
-            const videos =
-                found.length ? await keepPlayable(found) : [];
+            let videos = [];
+
+            if (found.length) {
+
+                try {
+                    videos = await keepPlayable(found);
+                } catch (error) {
+                    console.error("Embeddable check failed, keeping videos anyway:", error.message);
+                    videos = found;
+                }
+            }
 
             topicSearchResults.set(topic, {
                 videos,
@@ -3319,8 +3353,10 @@ async function loadUniversityVideos(topic = "all", extra = "") {
     const regex =
         VIDEO_TOPIC_REGEX[safeTopic];
 
-    let pool =
+    const stationPool =
         allStationVideos();
+
+    let topicPool = [];
 
     // Topic search adds videos from any Kenyan channel. A free-text
     // keyword (extra) only filters what is already collected.
@@ -3328,7 +3364,7 @@ async function loadUniversityVideos(topic = "all", extra = "") {
 
         try {
 
-            pool = pool.concat(await searchTopicVideos(safeTopic));
+            topicPool = await searchTopicVideos(safeTopic);
 
         } catch (error) {
 
@@ -3337,13 +3373,40 @@ async function loadUniversityVideos(topic = "all", extra = "") {
 
     } else {
 
-        topicSearchResults.forEach(entry => pool.push(...freshOnly(entry.videos)));
+        topicSearchResults.forEach(entry => topicPool.push(...freshOnly(entry.videos)));
     }
 
-    const wanted =
-        extra
-            ? pool.filter(video => video.text.toLowerCase().includes(extra.toLowerCase()))
-            : pool.filter(video => regex.test(video.text));
+    // Videos YouTube returned for the topic search are trusted as
+    // on-topic; station uploads must match the topic's keywords.
+    const preferred = new Set();
+
+    let wanted;
+
+    if (extra) {
+
+        wanted =
+            stationPool
+                .concat(topicPool)
+                .filter(video => video.text.toLowerCase().includes(extra.toLowerCase()));
+
+        wanted.forEach(video => preferred.add(videoKey(video)));
+
+    } else {
+
+        wanted =
+            stationPool
+                .filter(video => regex.test(video.text))
+                .concat(topicPool);
+
+        wanted.forEach(video => preferred.add(videoKey(video)));
+
+        // Not enough relevant videos: add the stations' latest uploads
+        // (relevant ones stay on top, these follow).
+        if (safeTopic === "all" && wanted.length < MIN_VIDEOS_PER_PAGE) {
+
+            wanted = wanted.concat(stationPool);
+        }
+    }
 
     const seen = new Set();
 
@@ -3361,8 +3424,8 @@ async function loadUniversityVideos(topic = "all", extra = "") {
             })
             .sort(
                 (a, b) =>
-                    new Date(b.published) -
-                    new Date(a.published)
+                    (Number(preferred.has(videoKey(b))) - Number(preferred.has(videoKey(a)))) ||
+                    (new Date(b.published) - new Date(a.published))
             )
             .slice(0, 60);
 
@@ -3436,6 +3499,8 @@ app.get(
                 source: cache.source,
                 maxAgeHours: VIDEO_MAX_AGE_HOURS,
                 updatedAt: cache.updatedAt,
+                apiKeySet: Boolean(YOUTUBE_API_KEY),
+                lastError: youtubeLastError || null,
                 count: videos.length,
                 videos
             });
@@ -3450,6 +3515,44 @@ app.get(
                 videos: []
             });
         }
+    }
+);
+
+// Clears a pause and re-reads the stations now (e.g. right after fixing
+// the API key). Allowed once every 2 minutes.
+let lastVideoRefreshAt = 0;
+
+app.get(
+    "/api/university-videos/refresh",
+
+    async (req, res) => {
+
+        if (Date.now() - lastVideoRefreshAt < 2 * 60 * 1000) {
+
+            return res.status(429).json({ success: false, error: "Try again in a couple of minutes." });
+        }
+
+        lastVideoRefreshAt = Date.now();
+
+        youtubeBlockedUntil = 0;
+        youtubeLastError = "";
+        stationRefreshedAt = 0;
+
+        try {
+
+            await refreshStationVideos();
+
+        } catch (error) {
+
+            console.error("Manual video refresh failed:", error.message);
+        }
+
+        res.json({
+            success: true,
+            apiKeySet: Boolean(YOUTUBE_API_KEY),
+            lastError: youtubeLastError || null,
+            freshVideos: allStationVideos().length
+        });
     }
 );
 
