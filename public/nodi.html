@@ -36,7 +36,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 
-    <link rel="stylesheet" href="nodi.css?v=10">
+    <link rel="stylesheet" href="nodi.css?v=11">
 
     <script src="/socket.io/socket.io.js"></script>
 
@@ -875,6 +875,16 @@
             </button>
 
 
+            <!-- Call filters -->
+
+            <div id="callFilterChips" class="call-filter-chips">
+                <button type="button" class="call-filter-chip active" data-call-filter="all">All</button>
+                <button type="button" class="call-filter-chip" data-call-filter="missed">Missed</button>
+                <button type="button" class="call-filter-chip" data-call-filter="voice">Voice</button>
+                <button type="button" class="call-filter-chip" data-call-filter="video">Video</button>
+            </div>
+
+
             <!-- Recent calls heading -->
 
             <div class="friends-heading">
@@ -1494,6 +1504,19 @@
                 </button>
 
                 <button
+                    id="recViewOnceBtn"
+                    type="button"
+                    class="rec-view-once"
+                    title="View once"
+                    aria-label="Send as view once"
+                    aria-pressed="false"
+                    hidden>
+
+                    <span class="view-once-icon-stack"><i class="fa-regular fa-circle"></i><span>1</span></span>
+
+                </button>
+
+                <button
                     id="stopRecBtn"
                     class="stop-record">
 
@@ -1993,7 +2016,15 @@
                 <button type="button" id="raiseHandBtn"><i class="fa-regular fa-hand"></i><span>Raise hand</span></button>
                 <button type="button" id="callMessageBtn"><i class="fa-regular fa-message"></i><span>Send message</span></button>
                 <button type="button" id="screenShareBtn"><i class="fa-solid fa-display"></i><span>Share screen</span></button>
+                <button type="button" id="callEffectsBtn"><i class="fa-solid fa-wand-magic-sparkles"></i><span>Effects</span></button>
                 <button type="button" id="recordCallBtn"><i class="fa-solid fa-circle"></i><span>Record call</span></button>
+        </div>
+
+        <div id="callEffectsSheet" class="call-more-sheet call-effects-sheet hidden">
+            <div class="fx-head"><span>Effects</span><button type="button" class="fx-close" aria-label="Close effects"><i class="fa-solid fa-xmark"></i></button></div>
+            <div class="fx-filter-row"></div>
+            <button type="button" class="fx-toggle" data-fx-toggle="touchUp"><i class="fa-solid fa-wand-magic-sparkles"></i><span>Touch up</span></button>
+            <button type="button" class="fx-toggle" data-fx-toggle="lowLight"><i class="fa-regular fa-moon"></i><span>Low light</span></button>
         </div>
 
         <div class="call-controls">
@@ -3019,7 +3050,7 @@
 </div>
 
 
-<script src="client.js?v=11"></script>
+<script src="client.js?v=12"></script>
 
 </body>
 </html>

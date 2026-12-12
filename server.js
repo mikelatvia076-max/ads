@@ -4974,7 +4974,7 @@ io.on("connection", (socket) => {
             payload.viewOnce &&
             !isGroupId(payload.toId) &&
             message.attachment &&
-            (message.attachment.kind === "image" || message.attachment.kind === "video") &&
+            (message.attachment.kind === "image" || message.attachment.kind === "video" || message.attachment.kind === "audio") &&
             typeof message.attachment.url === "string" &&
             message.attachment.url.startsWith("/uploads/")
         ) {

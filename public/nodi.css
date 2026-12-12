@@ -8642,3 +8642,321 @@ html, body {
 
 .incoming-actions .reply-call { flex: 1; height: 45px; font-size: 12px; font-weight: 700; }
 .call-top #callStatusText, .call-top .call-timer-text { color: #fff !important; }
+
+
+/* =========================================================
+   WHATSAPP-STYLE ADDITIONS (added)
+========================================================= */
+
+/* ---- view once bubble (as in WhatsApp) ---- */
+
+.view-once-bubble {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 2px;
+    padding: 4px 6px 4px 2px;
+    font-size: 14.5px;
+    font-weight: 500;
+    color: inherit;
+    text-decoration: none;
+}
+
+.view-once-bubble .view-once-icon-stack {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    border: 2px dashed #25d366;
+    border-radius: 50%;
+    color: #25d366;
+    flex: none;
+}
+
+.view-once-bubble .view-once-icon-stack i { display: none; }
+
+.view-once-bubble .view-once-icon-stack span {
+    position: static;
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1;
+}
+
+.view-once-bubble.view-once-open {
+    padding: 6px 14px 6px 8px;
+    border-radius: 18px;
+    background: rgba(255, 255, 255, 0.1);
+}
+
+.view-once-bubble.opened {
+    opacity: 0.7;
+    text-decoration: none;
+    font-weight: 400;
+}
+
+.view-once-bubble.opened .view-once-icon-stack {
+    border-style: solid;
+    border-color: currentColor;
+    color: inherit;
+}
+
+.view-once-bubble .view-once-kind {
+    font-size: 15px;
+    opacity: 0.8;
+}
+
+/* ---- view once full-screen viewer ---- */
+
+.view-once-viewer {
+    background: #000 !important;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+}
+
+.vo-topbar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: max(12px, env(safe-area-inset-top)) 14px 14px;
+    color: #fff;
+    background: linear-gradient(rgba(0, 0, 0, 0.7), transparent);
+    z-index: 2;
+}
+
+.vo-close {
+    width: 38px;
+    height: 38px;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: #fff;
+    font-size: 20px;
+}
+
+.vo-title { display: flex; flex-direction: column; line-height: 1.25; }
+.vo-title strong { font-size: 16px; font-weight: 600; }
+.vo-title small { font-size: 12.5px; opacity: 0.8; display: flex; align-items: center; gap: 6px; }
+
+.vo-title .view-once-icon-stack {
+    width: 14px;
+    height: 14px;
+    border: 1.5px dashed #fff;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 8px;
+    font-weight: 700;
+}
+
+.vo-footer {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 18px 20px max(20px, env(safe-area-inset-bottom));
+    text-align: center;
+    color: #d1d7db;
+    font-size: 13px;
+    background: linear-gradient(transparent, rgba(0, 0, 0, 0.75));
+}
+
+.view-once-viewer .vo-audio {
+    width: min(86vw, 360px);
+    padding: 18px;
+    border-radius: 18px;
+    background: #1f2c34;
+    color: #e9edef;
+}
+
+.view-once-viewer img,
+.view-once-viewer video {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+}
+
+/* ---- WhatsApp-style voice note player ---- */
+
+.voice-note-player {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 220px;
+    max-width: 280px;
+    padding: 4px 2px;
+}
+
+.voice-note-player .vn-play {
+    flex: none;
+    width: 38px;
+    height: 38px;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: inherit;
+    font-size: 20px;
+}
+
+.voice-note-player .vn-mid { flex: 1; min-width: 0; }
+
+.voice-note-player .vn-wave {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    height: 30px;
+    cursor: pointer;
+}
+
+.voice-note-player .vn-wave span {
+    flex: 1;
+    min-width: 2px;
+    border-radius: 2px;
+    background: currentColor;
+    opacity: 0.35;
+}
+
+.voice-note-player .vn-wave span.played { opacity: 1; }
+
+.voice-note-player .vn-dot {
+    position: absolute;
+    top: 50%;
+    left: 0;
+    width: 11px;
+    height: 11px;
+    margin: -5px 0 0 -5px;
+    border-radius: 50%;
+    background: #25d366;
+    pointer-events: none;
+}
+
+.voice-note-player .vn-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 2px;
+    font-size: 11.5px;
+    opacity: 0.85;
+}
+
+.voice-note-player .vn-speed { background: rgba(255, 255, 255, 0.18); color: inherit; }
+
+/* ---- view-once toggle on the voice recording bar ---- */
+
+.rec-view-once {
+    width: 38px;
+    height: 38px;
+    border: 0;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.1);
+    color: inherit;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.rec-view-once[hidden] { display: none; }
+
+.rec-view-once .view-once-icon-stack {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border: 2px dashed currentColor;
+    border-radius: 50%;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.rec-view-once .view-once-icon-stack i { display: none; }
+.rec-view-once .view-once-icon-stack span { position: static; font-size: 11px; font-weight: 700; }
+
+.rec-view-once.active { background: #25d366; color: #fff; }
+
+/* ---- video call effects sheet ---- */
+
+.call-effects-sheet { padding: 12px; }
+
+.call-effects-sheet .fx-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 4px 8px;
+    color: #e9edef;
+    font-weight: 600;
+}
+
+.call-effects-sheet .fx-head .fx-close {
+    padding: 6px 10px;
+    border-radius: 50%;
+    width: auto;
+}
+
+.fx-filter-row {
+    display: flex;
+    gap: 8px;
+    overflow-x: auto;
+    padding: 4px 2px 10px;
+    scrollbar-width: none;
+}
+
+.fx-filter-row::-webkit-scrollbar { display: none; }
+
+.call-effects-sheet .fx-chip {
+    flex: none;
+    padding: 8px 14px;
+    border-radius: 18px;
+    background: #2a3942;
+    color: #e9edef;
+    font-size: 13px;
+    white-space: nowrap;
+}
+
+.call-effects-sheet .fx-chip.on { background: #25d366; color: #0b141a; }
+
+.call-effects-sheet .fx-toggle { justify-content: space-between; }
+.call-effects-sheet .fx-toggle.on { color: #25d366; }
+.call-effects-sheet .fx-toggle .fx-state { margin-left: auto; font-size: 12px; opacity: 0.8; }
+
+/* ---- call log filter chips (Calls tab) ---- */
+
+.call-filter-chips {
+    display: flex;
+    gap: 8px;
+    padding: 4px 14px 10px;
+    overflow-x: auto;
+    scrollbar-width: none;
+}
+
+.call-filter-chips::-webkit-scrollbar { display: none; }
+
+.call-filter-chips .call-filter-chip {
+    flex: none;
+    padding: 6px 14px;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    border-radius: 18px;
+    background: transparent;
+    color: inherit;
+    font-size: 13.5px;
+}
+
+.call-filter-chips .call-filter-chip.active {
+    background: rgba(37, 211, 102, 0.18);
+    border-color: #25d366;
+    color: #25d366;
+    font-weight: 600;
+}
+
+.call-history-item.missed strong { color: #ef4444; }
+.call-history-item.missed small i { color: #ef4444; }

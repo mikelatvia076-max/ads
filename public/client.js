@@ -575,6 +575,7 @@ async function showSystemMessageNotification(convoKey, title, body, icon) {
                 icon: icon || undefined,
                 tag: `chat-${convoKey}`,
                 renotify: true,
+                vibrate: [200, 100, 200],
                 data
             });
             return;
@@ -1187,6 +1188,11 @@ function playTone(
 
 const NOTIFICATION_PRESETS = {
 
+    device: {
+        label: "Phone default (system sound)",
+        play: () => playPhoneMessageSound()
+    },
+
     chime: {
         label: "Chime",
         play: (ctx) => {
@@ -1265,6 +1271,12 @@ function playTrill(
 
 const RINGTONE_PRESETS = {
 
+    device: {
+        label: "Phone default (system ringtone)",
+        cycleMs: 3500,
+        play: () => previewPhoneRing()
+    },
+
     whatsapp: {
         label: "WhatsApp-style Ring",
         cycleMs: 3200,
@@ -1337,7 +1349,7 @@ function getSoundChoice(kind) {
 
     return (
         localStorage.getItem(`siteChat${kind}Choice`) ||
-        (kind === "Ringtone" ? "whatsapp" : "chime")
+        "device"
     );
 
 }
@@ -1400,12 +1412,20 @@ let ringtoneInterval =
 let ringtoneAudioEl =
     null;
 
-function startRingtoneLoop() {
+function startRingtoneLoop(isIncoming) {
 
     stopRingtoneLoop();
 
     const choice =
         getSoundChoice("Ringtone");
+
+    // "Phone default": the phone itself rings/vibrates for an
+    // incoming call. Outgoing ringback (or no notification
+    // permission) falls back to the built-in ring below.
+    if (choice === "device" && isIncoming && phoneSoundsAvailable()) {
+        startPhoneRing();
+        return;
+    }
 
     if (choice === "custom") {
 
@@ -1434,7 +1454,7 @@ function startRingtoneLoop() {
 
 
     const preset =
-        RINGTONE_PRESETS[choice] ||
+        (choice !== "device" && RINGTONE_PRESETS[choice]) ||
         RINGTONE_PRESETS.whatsapp;
 
     const ctx =
@@ -1451,6 +1471,8 @@ function startRingtoneLoop() {
 }
 
 function stopRingtoneLoop() {
+
+    stopPhoneRing();
 
     if (ringtoneInterval) {
 
@@ -7973,7 +7995,7 @@ function renderSettingsPanel() {
         section(
             "Notification",
             "Message notification sound",
-            "Plays when you receive a new message"
+            "Plays when you receive a new message. \"Phone default\" uses your phone's own notification sound"
         )
     );
 
@@ -7981,7 +8003,7 @@ function renderSettingsPanel() {
         section(
             "Ringtone",
             "Call ringtone",
-            "Plays while an incoming call is ringing"
+            "Plays while an incoming call is ringing. \"Phone default\" uses your phone's notification sound and vibration"
         )
     );
 
@@ -11699,7 +11721,7 @@ if ($id("startLiveLocationBtn")) {
 
 function buildViewOnceEl(kind, mine, opened, messageId) {
 
-    const label = kind === "video" ? "Video" : "Photo";
+    const label = kind === "video" ? "Video" : kind === "audio" ? "Voice message" : "Photo";
 
     const el = document.createElement(!mine && !opened ? "button" : "div");
     el.className = "view-once-bubble" + (opened ? " opened" : "") + (!mine && !opened ? " view-once-open" : "");
@@ -11707,7 +11729,7 @@ function buildViewOnceEl(kind, mine, opened, messageId) {
 
     el.innerHTML =
         '<span class="view-once-icon-stack"><i class="fa-regular fa-circle"></i><span>1</span></span>' +
-        `<span>${opened ? (mine ? label + " · Opened" : "Opened") : (mine ? label + " · View once" : label)}</span>`;
+        `<span class="view-once-text">${opened ? "Opened" : label}</span>`;
 
     if (!mine && !opened) {
 
@@ -11735,8 +11757,10 @@ async function showViewOnceViewer(url, kind) {
     document.body.appendChild(overlay);
 
     let blobUrl = null;
+    let player = null;
 
     const dismiss = () => {
+        if (player && player._audio) player._audio.pause();
         overlay.remove();
         if (blobUrl) URL.revokeObjectURL(blobUrl);
     };
@@ -11751,11 +11775,22 @@ async function showViewOnceViewer(url, kind) {
     } catch (err) {
 
         dismiss();
-        showNiceAlert("This couldn't be loaded, and view-once media can't be opened a second time.", { title: "Couldn't open" });
+        showNiceAlert("This couldn't be loaded, and view-once media can't be opened a second time.", { title: "Couldn't open", });
         return;
     }
 
     overlay.innerHTML = "";
+
+    const label = kind === "video" ? "Video" : kind === "audio" ? "Voice message" : "Photo";
+    const who = (activeChat && activeChat.name) ? activeChat.name : "";
+
+    const top = document.createElement("div");
+    top.className = "vo-topbar";
+    top.innerHTML =
+        '<button type="button" class="vo-close" aria-label="Close"><i class="fa-solid fa-arrow-left"></i></button>' +
+        `<div class="vo-title"><strong>${escapeHtml(who)}</strong>` +
+        `<small><span class="view-once-icon-stack">1</span> ${label} · View once</small></div>`;
+    top.querySelector(".vo-close").addEventListener("click", dismiss);
 
     let media;
 
@@ -11766,28 +11801,29 @@ async function showViewOnceViewer(url, kind) {
         media.playsInline = true;
         media.setAttribute("controlsList", "nodownload noremoteplayback");
         media.disablePictureInPicture = true;
+        media.src = blobUrl;
+    } else if (kind === "audio") {
+        media = document.createElement("div");
+        media.className = "vo-audio";
+        player = buildVoiceNotePlayer(blobUrl, { autoplay: true });
+        media.appendChild(player);
     } else {
         media = document.createElement("img");
         media.draggable = false;
+        media.src = blobUrl;
+        // tapping the photo (not the controls) closes it
+        media.addEventListener("click", dismiss);
     }
 
-    media.src = blobUrl;
     media.addEventListener("contextmenu", (e) => e.preventDefault());
 
-    const badge = document.createElement("div");
-    badge.className = "view-once-badge";
-    badge.innerHTML = '<i class="fa-regular fa-circle"></i> View once';
+    const foot = document.createElement("div");
+    foot.className = "vo-footer";
+    foot.textContent = `This ${label.toLowerCase()} can only be opened once`;
 
-    const close = document.createElement("button");
-    close.type = "button";
-    close.className = "media-lightbox-close";
-    close.setAttribute("aria-label", "Close");
-    close.innerHTML = '<i class="fa-solid fa-xmark"></i>';
-    close.addEventListener("click", dismiss);
-
+    overlay.appendChild(top);
     overlay.appendChild(media);
-    overlay.appendChild(badge);
-    overlay.appendChild(close);
+    overlay.appendChild(foot);
 }
 
 socket.on("view-once-content", ({ messageId, url, kind, expired } = {}) => {
@@ -11870,12 +11906,7 @@ function renderRichAttachment(att) {
 
     if (kind === "audio") {
 
-        const audio = document.createElement("audio");
-        audio.className = "chat-audio";
-        audio.controls = true;
-        audio.preload = "metadata";
-        audio.src = att.url;
-        return audio;
+        return buildVoiceNotePlayer(att.url);
     }
 
     return null;
@@ -13676,7 +13707,8 @@ if (stopRecBtn) {
 
                     await uploadAndSend(
                         file,
-                        "audio"
+                        "audio",
+                        { viewOnce: voiceViewOnceFlag() }
                     );
 
                 };
@@ -15599,6 +15631,8 @@ function endCallCleanup() {
 
     stopCallRecording(true);
 
+    resetCallEffects();
+
     if (screenShareBtn) {
         screenShareBtn.classList.remove("active-control");
     }
@@ -15726,7 +15760,7 @@ if (speakerBtn) {
 async function toggleScreenShare() {
 
     if (!navigator.mediaDevices?.getDisplayMedia) {
-        showNiceAlert("Phone browsers can't share the screen. Use a computer to share.", { title: "Screen share", icon: "fa-desktop" });
+        showNiceAlert("Mobile browsers (Chrome and Safari on phones) don't allow websites to share the phone screen, so this works from a computer. Sharing from a phone needs a native app wrapper around this site.", { title: "Screen share", icon: "fa-desktop" });
         return;
     }
 
@@ -16074,7 +16108,7 @@ function showIncomingCallScreen(titleText, bodyText, avatarHtml) {
         incomingCall.classList.remove("hidden");
     }
 
-    startRingtoneLoop();
+    startRingtoneLoop(true);
 }
 
 function hideIncomingCallScreen() {
@@ -16587,6 +16621,8 @@ socket.on(
 socket.on(
     "call-ended",
     () => {
+
+        markMissedCallIfRinging();
 
         endCallCleanup();
 
@@ -18936,7 +18972,7 @@ function renderCallHistory() {
     const emptyEl = $id("noCallHistory");
     if (!listEl) return;
 
-    const history = getCallHistory();
+    const history = applyCallHistoryFilter(getCallHistory());
 
     listEl.querySelectorAll(".call-history-item").forEach(el => el.remove());
 
@@ -18949,7 +18985,7 @@ function renderCallHistory() {
 
     history.forEach(entry => {
         const item = document.createElement("div");
-        item.className = "find-friend-btn call-history-item";
+        item.className = "find-friend-btn call-history-item" + (entry.direction === "missed" ? " missed" : "");
         const icon = entry.direction === "outgoing" ? "fa-arrow-up-right-from-square" : entry.direction === "missed" ? "fa-phone-slash" : "fa-arrow-down-left";
         item.innerHTML = `
             <span class="find-icon"><i class="fa-solid ${entry.callType === "video" ? "fa-video" : "fa-phone"}"></i></span>
@@ -19668,4 +19704,718 @@ function sendCallSignal(type, value) {
         declineCallBtn.click();
         socket.emit("chat-message", { toId: fromId, text: "Can't talk now. I'll call you back." });
     });
+})();
+
+
+// ============================================================
+// WHATSAPP-STYLE ADDITIONS (added)
+// 1. Phone (system) notification sound + ringing
+// 2. WhatsApp-style voice-note player (waveform, 1x/1.5x/2x)
+// 3. View-once voice notes (toggle on the recording bar)
+// 4. Video-call effects (filters, touch up, low light)
+// 5. Call-log filters + missed-call logging
+// 6. Swipe a message to reply
+// ============================================================
+
+
+// ------------------------------------------------------------
+// 1. PHONE (SYSTEM) SOUNDS
+// A website can't read the phone's ringtone file, but it CAN ask
+// the phone to post a notification - and the phone then plays its
+// own notification sound and vibration. That is what "Phone
+// default" uses. If notifications are not allowed, the built-in
+// tones are used instead so the user never gets silence.
+// ------------------------------------------------------------
+
+let phoneRingTimer = null;
+
+function phoneSoundsAvailable() {
+    return (
+        "Notification" in window &&
+        Notification.permission === "granted" &&
+        "serviceWorker" in navigator
+    );
+}
+
+function askPhoneSoundPermission() {
+    try {
+        if ("Notification" in window && Notification.permission === "default") {
+            Notification.requestPermission();
+        }
+    } catch (error) { /* ignore */ }
+}
+
+async function postPhoneNotification(title, options) {
+    try {
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (!reg) return false;
+        await reg.showNotification(title, options);
+        return true;
+    } catch (error) {
+        return false;
+    }
+}
+
+async function closePhoneNotifications(tag) {
+    try {
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (!reg) return;
+        const list = await reg.getNotifications({ tag });
+        list.forEach(n => n.close());
+    } catch (error) { /* ignore */ }
+}
+
+function playPhoneMessageSound() {
+
+    try { if (navigator.vibrate) navigator.vibrate([120, 60, 120]); } catch (error) { /* ignore */ }
+
+    if (!phoneSoundsAvailable()) {
+        askPhoneSoundPermission();
+        NOTIFICATION_PRESETS.chime.play(getAudioCtx());
+        return;
+    }
+
+    // when the page is in the background the normal system
+    // notification for the message already makes the sound
+    if (document.hidden) return;
+
+    postPhoneNotification("New message", {
+        body: "",
+        tag: "phone-sound",
+        renotify: true,
+        silent: false,
+        vibrate: [120, 60, 120],
+        data: { type: "sound" }
+    }).then(ok => {
+        if (!ok) NOTIFICATION_PRESETS.chime.play(getAudioCtx());
+        else setTimeout(() => closePhoneNotifications("phone-sound"), 1500);
+    });
+}
+
+function startPhoneRing() {
+
+    stopPhoneRing();
+
+    const title = (incomingTitle && incomingTitle.textContent) || "Incoming call";
+    const body = (incomingText && incomingText.textContent) || "";
+    const pattern = [900, 500, 900, 500, 900];
+
+    const ring = () => {
+        try { if (navigator.vibrate) navigator.vibrate(pattern); } catch (error) { /* ignore */ }
+        postPhoneNotification(title, {
+            body,
+            tag: "incoming-call-ring",
+            renotify: true,
+            requireInteraction: true,
+            silent: false,
+            vibrate: pattern,
+            data: { type: "call-ring" }
+        });
+    };
+
+    ring();
+    phoneRingTimer = setInterval(ring, 3500);
+}
+
+function stopPhoneRing() {
+
+    if (phoneRingTimer) {
+        clearInterval(phoneRingTimer);
+        phoneRingTimer = null;
+        try { if (navigator.vibrate) navigator.vibrate(0); } catch (error) { /* ignore */ }
+        closePhoneNotifications("incoming-call-ring");
+    }
+}
+
+function previewPhoneRing() {
+
+    if (!phoneSoundsAvailable()) {
+        askPhoneSoundPermission();
+        RINGTONE_PRESETS.whatsapp.play(getAudioCtx());
+        return;
+    }
+
+    try { if (navigator.vibrate) navigator.vibrate([900, 300, 900]); } catch (error) { /* ignore */ }
+
+    postPhoneNotification("Ringtone preview", {
+        body: "This is how an incoming call will sound",
+        tag: "ring-preview",
+        renotify: true,
+        silent: false,
+        vibrate: [900, 300, 900],
+        data: { type: "sound" }
+    }).then(() => setTimeout(() => closePhoneNotifications("ring-preview"), 2500));
+}
+
+
+// ------------------------------------------------------------
+// 2. WHATSAPP-STYLE VOICE-NOTE PLAYER
+// ------------------------------------------------------------
+
+function fmtVoiceTime(sec) {
+    if (!isFinite(sec) || sec < 0) sec = 0;
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function buildVoiceNotePlayer(url, opts) {
+
+    opts = opts || {};
+
+    const wrap = document.createElement("div");
+    wrap.className = "voice-note-player";
+
+    const audio = new Audio();
+    audio.preload = "metadata";
+    audio.src = url;
+
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = "vn-play";
+    playBtn.setAttribute("aria-label", "Play voice message");
+    playBtn.innerHTML = '<i class="fa-solid fa-play"></i>';
+
+    const mid = document.createElement("div");
+    mid.className = "vn-mid";
+
+    const wave = document.createElement("div");
+    wave.className = "vn-wave";
+
+    // deterministic pseudo-waveform so the same note always looks the same
+    let seed = 7;
+    for (let i = 0; i < url.length; i++) seed = (seed * 31 + url.charCodeAt(i)) % 9973;
+    const bars = [];
+    for (let i = 0; i < 34; i++) {
+        seed = (seed * 9301 + 49297) % 233280;
+        const bar = document.createElement("span");
+        bar.style.height = (18 + Math.round((seed / 233280) * 82)) + "%";
+        wave.appendChild(bar);
+        bars.push(bar);
+    }
+
+    const dot = document.createElement("i");
+    dot.className = "vn-dot";
+    wave.appendChild(dot);
+
+    const meta = document.createElement("div");
+    meta.className = "vn-meta";
+
+    const time = document.createElement("span");
+    time.className = "vn-time";
+    time.textContent = "0:00";
+
+    const speedBtn = document.createElement("button");
+    speedBtn.type = "button";
+    speedBtn.className = "voice-speed-btn vn-speed";
+    speedBtn.textContent = "1x";
+    speedBtn.hidden = true;
+
+    meta.appendChild(time);
+    meta.appendChild(speedBtn);
+    mid.appendChild(wave);
+    mid.appendChild(meta);
+    wrap.appendChild(playBtn);
+    wrap.appendChild(mid);
+
+    // recorded webm files report an infinite duration until seeked to the end
+    let fixedDuration = false;
+    audio.addEventListener("loadedmetadata", () => {
+        if (audio.duration === Infinity && !fixedDuration) {
+            fixedDuration = true;
+            audio.currentTime = 1e101;
+            audio.addEventListener("timeupdate", function fix() {
+                audio.removeEventListener("timeupdate", fix);
+                audio.currentTime = 0;
+                time.textContent = fmtVoiceTime(audio.duration);
+            });
+        } else {
+            time.textContent = fmtVoiceTime(audio.duration);
+        }
+    });
+
+    const paint = () => {
+        const d = audio.duration;
+        const frac = isFinite(d) && d > 0 ? audio.currentTime / d : 0;
+        const upto = Math.round(frac * bars.length);
+        bars.forEach((b, i) => b.classList.toggle("played", i < upto));
+        dot.style.left = (frac * 100) + "%";
+        time.textContent = audio.paused && audio.currentTime === 0
+            ? fmtVoiceTime(audio.duration)
+            : fmtVoiceTime(audio.currentTime);
+    };
+
+    audio.addEventListener("timeupdate", paint);
+
+    audio.addEventListener("play", () => {
+        // only one voice note plays at a time
+        document.querySelectorAll(".voice-note-player").forEach(other => {
+            if (other !== wrap && other._audio && !other._audio.paused) other._audio.pause();
+        });
+        playBtn.innerHTML = '<i class="fa-solid fa-pause"></i>';
+        speedBtn.hidden = false;
+    });
+
+    audio.addEventListener("pause", () => {
+        playBtn.innerHTML = '<i class="fa-solid fa-play"></i>';
+    });
+
+    audio.addEventListener("ended", () => {
+        audio.currentTime = 0;
+        speedBtn.hidden = true;
+        paint();
+    });
+
+    playBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (audio.paused) audio.play().catch(() => {});
+        else audio.pause();
+    });
+
+    wave.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const rect = wave.getBoundingClientRect();
+        const d = audio.duration;
+        if (!isFinite(d) || !rect.width) return;
+        audio.currentTime = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width)) * d;
+        paint();
+    });
+
+    const speeds = [1, 1.5, 2];
+    let speedIdx = 0;
+
+    speedBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        speedIdx = (speedIdx + 1) % speeds.length;
+        audio.playbackRate = speeds[speedIdx];
+        speedBtn.textContent = speeds[speedIdx] + "x";
+    });
+
+    wrap._audio = audio;
+
+    if (opts.autoplay) audio.play().catch(() => {});
+
+    return wrap;
+}
+
+
+// ------------------------------------------------------------
+// 3. VIEW-ONCE VOICE NOTES (toggle on the recording bar)
+// ------------------------------------------------------------
+
+let pendingVoiceViewOnce = false;
+
+function voiceViewOnceFlag() {
+
+    const flag = pendingVoiceViewOnce && !!activeChat && !activeChat.isGroup;
+    pendingVoiceViewOnce = false;
+
+    const btn = document.getElementById("recViewOnceBtn");
+    if (btn) {
+        btn.classList.remove("active");
+        btn.setAttribute("aria-pressed", "false");
+    }
+
+    return flag;
+}
+
+(function wireRecordingViewOnce() {
+
+    const btn = document.getElementById("recViewOnceBtn");
+    const bar = document.getElementById("recordingBar");
+    if (!btn || !bar) return;
+
+    btn.addEventListener("click", () => {
+        pendingVoiceViewOnce = !pendingVoiceViewOnce;
+        btn.classList.toggle("active", pendingVoiceViewOnce);
+        btn.setAttribute("aria-pressed", String(pendingVoiceViewOnce));
+    });
+
+    // show only in one-to-one chats (same rule as photos/videos).
+    // The choice starts off every time a new recording begins; it is
+    // cleared when the note is sent (voiceViewOnceFlag) or cancelled.
+    let wasOpen = false;
+
+    new MutationObserver(() => {
+        const open = !bar.classList.contains("hidden");
+        if (open && !wasOpen) {
+            pendingVoiceViewOnce = false;
+            btn.classList.remove("active");
+            btn.setAttribute("aria-pressed", "false");
+        }
+        wasOpen = open;
+        btn.hidden = !(open && !!activeChat && !activeChat.isGroup);
+    }).observe(bar, { attributes: true, attributeFilter: ["class"] });
+
+    const cancelBtn = document.getElementById("cancelRecBtn");
+    if (cancelBtn) {
+        cancelBtn.addEventListener("click", () => {
+            pendingVoiceViewOnce = false;
+            btn.classList.remove("active");
+            btn.setAttribute("aria-pressed", "false");
+        });
+    }
+
+})();
+
+
+// ------------------------------------------------------------
+// 4. VIDEO-CALL EFFECTS (filters, touch up, low light)
+// The camera is drawn onto a canvas with the chosen effect and the
+// canvas video replaces the camera track being sent, so the other
+// person sees the effect too.
+// ------------------------------------------------------------
+
+const CALL_FILTERS = {
+    none:    { label: "Original", css: "" },
+    warm:    { label: "Warm",     css: "sepia(0.25) saturate(1.3) hue-rotate(-10deg) brightness(1.05)" },
+    cool:    { label: "Cool",     css: "saturate(1.1) hue-rotate(15deg) brightness(1.03) contrast(1.05)" },
+    mono:    { label: "Black & white", css: "grayscale(1) contrast(1.1)" },
+    vintage: { label: "Vintage",  css: "sepia(0.6) contrast(0.95) brightness(1.05)" },
+    vivid:   { label: "Vivid",    css: "saturate(1.6) contrast(1.1)" },
+    dim:     { label: "Dim",      css: "brightness(0.75) contrast(1.05)" },
+    dream:   { label: "Dreamy",   css: "blur(0.6px) brightness(1.1) saturate(1.2)" }
+};
+
+let callEffect = { filter: "none", touchUp: false, lowLight: false };
+
+let fxCanvas = null;
+let fxCtx = null;
+let fxVideo = null;
+let fxStream = null;
+let fxTrack = null;
+let fxTimer = null;
+let fxSourceTrack = null;
+let fxTick = 0;
+
+function callEffectsSupported() {
+    try {
+        const c = document.createElement("canvas");
+        const x = c.getContext("2d");
+        return !!(x && "filter" in x && typeof c.captureStream === "function");
+    } catch (error) {
+        return false;
+    }
+}
+
+function callEffectIsOn() {
+    return callEffect.filter !== "none" || callEffect.touchUp || callEffect.lowLight;
+}
+
+function currentFxFilterCss() {
+    const parts = [];
+    if (callEffect.lowLight) parts.push("brightness(1.35) contrast(1.1) saturate(1.1)");
+    const f = CALL_FILTERS[callEffect.filter];
+    if (f && f.css) parts.push(f.css);
+    return parts.join(" ") || "none";
+}
+
+function fxDrawFrame() {
+
+    if (!fxCtx || !fxVideo) return;
+
+    // follow the camera if it was flipped / swapped during the call
+    if (cameraTrack && cameraTrack !== fxSourceTrack) {
+        fxSourceTrack = cameraTrack;
+        fxVideo.srcObject = new MediaStream([cameraTrack]);
+        fxVideo.play().catch(() => {});
+    }
+
+    if (fxVideo.readyState < 2) return;
+
+    const w = fxVideo.videoWidth || 640;
+    const h = fxVideo.videoHeight || 480;
+
+    if (fxCanvas.width !== w || fxCanvas.height !== h) {
+        fxCanvas.width = w;
+        fxCanvas.height = h;
+    }
+
+    fxCtx.filter = currentFxFilterCss();
+    fxCtx.drawImage(fxVideo, 0, 0, w, h);
+
+    if (callEffect.touchUp) {
+        // softens the picture slightly, like WhatsApp's "Touch up"
+        fxCtx.save();
+        fxCtx.globalAlpha = 0.4;
+        fxCtx.filter = currentFxFilterCss() + " blur(2.5px) brightness(1.05)";
+        fxCtx.drawImage(fxVideo, 0, 0, w, h);
+        fxCtx.restore();
+    }
+
+    // keep the sent / previewed video on the effect track if another
+    // part of the call code swapped it back to the raw camera
+    fxTick++;
+    if (fxTick % 15 === 0 && !screenShareStream && pc) {
+        const sender = pc.getSenders().find(s => s.track && s.track.kind === "video");
+        if (sender && fxTrack && sender.track !== fxTrack) sender.replaceTrack(fxTrack).catch(() => {});
+        if (localVideo && fxStream && localVideo.srcObject !== fxStream) localVideo.srcObject = fxStream;
+    }
+}
+
+async function refreshCallEffects() {
+
+    if (!callEffectIsOn()) {
+        await stopCallEffects(true);
+        return;
+    }
+
+    if (!pc || currentCallType !== "video" || !cameraTrack) {
+        showNiceAlert("Effects can be used during a video call.", { title: "Effects", icon: "fa-wand-magic-sparkles" });
+        callEffect = { filter: "none", touchUp: false, lowLight: false };
+        syncCallEffectsSheet();
+        return;
+    }
+
+    if (!callEffectsSupported()) {
+        showNiceAlert("This browser can't apply video effects. Chrome on Android and desktop browsers can.", { title: "Effects", icon: "fa-wand-magic-sparkles" });
+        callEffect = { filter: "none", touchUp: false, lowLight: false };
+        syncCallEffectsSheet();
+        return;
+    }
+
+    if (!fxTrack) {
+
+        fxCanvas = document.createElement("canvas");
+        fxCanvas.width = 640;
+        fxCanvas.height = 480;
+        fxCtx = fxCanvas.getContext("2d");
+
+        fxVideo = document.createElement("video");
+        fxVideo.muted = true;
+        fxVideo.playsInline = true;
+        fxSourceTrack = cameraTrack;
+        fxVideo.srcObject = new MediaStream([cameraTrack]);
+        await fxVideo.play().catch(() => {});
+
+        fxStream = fxCanvas.captureStream(30);
+        fxTrack = fxStream.getVideoTracks()[0];
+        fxTimer = setInterval(fxDrawFrame, 33);
+        fxDrawFrame();
+    }
+
+    if (screenShareStream) return; // applied automatically once sharing stops
+
+    const sender = pc.getSenders().find(s => s.track && s.track.kind === "video");
+    if (sender) await sender.replaceTrack(fxTrack).catch(() => {});
+    if (localVideo) localVideo.srcObject = fxStream;
+}
+
+async function stopCallEffects(restoreCamera) {
+
+    if (fxTimer) {
+        clearInterval(fxTimer);
+        fxTimer = null;
+    }
+
+    const hadTrack = !!fxTrack;
+
+    if (restoreCamera && hadTrack && pc && cameraTrack && !screenShareStream) {
+        const sender = pc.getSenders().find(s => s.track && s.track.kind === "video");
+        if (sender) await sender.replaceTrack(cameraTrack).catch(() => {});
+        if (localVideo && localStream) localVideo.srcObject = localStream;
+    }
+
+    if (fxTrack) fxTrack.stop();
+
+    fxTrack = null;
+    fxStream = null;
+    fxCanvas = null;
+    fxCtx = null;
+    fxSourceTrack = null;
+
+    if (fxVideo) {
+        fxVideo.srcObject = null;
+        fxVideo = null;
+    }
+}
+
+function resetCallEffects() {
+    callEffect = { filter: "none", touchUp: false, lowLight: false };
+    stopCallEffects(false);
+    syncCallEffectsSheet();
+    const sheet = document.getElementById("callEffectsSheet");
+    if (sheet) sheet.classList.add("hidden");
+}
+
+function syncCallEffectsSheet() {
+
+    const sheet = document.getElementById("callEffectsSheet");
+    if (!sheet) return;
+
+    sheet.querySelectorAll("[data-fx-filter]").forEach(btn => {
+        btn.classList.toggle("on", btn.dataset.fxFilter === callEffect.filter);
+    });
+
+    const touch = sheet.querySelector("[data-fx-toggle=\"touchUp\"]");
+    const low = sheet.querySelector("[data-fx-toggle=\"lowLight\"]");
+    if (touch) touch.classList.toggle("on", callEffect.touchUp);
+    if (low) low.classList.toggle("on", callEffect.lowLight);
+}
+
+(function wireCallEffects() {
+
+    const sheet = document.getElementById("callEffectsSheet");
+    const openBtn = document.getElementById("callEffectsBtn");
+    const moreSheet = document.getElementById("callMoreSheet");
+    if (!sheet || !openBtn) return;
+
+    const row = sheet.querySelector(".fx-filter-row");
+
+    Object.entries(CALL_FILTERS).forEach(([key, f]) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "fx-chip";
+        chip.dataset.fxFilter = key;
+        chip.textContent = f.label;
+        chip.addEventListener("click", () => {
+            callEffect.filter = key;
+            syncCallEffectsSheet();
+            refreshCallEffects();
+        });
+        row.appendChild(chip);
+    });
+
+    sheet.querySelectorAll("[data-fx-toggle]").forEach(btn => {
+        btn.addEventListener("click", () => {
+            const k = btn.dataset.fxToggle;
+            callEffect[k] = !callEffect[k];
+            syncCallEffectsSheet();
+            refreshCallEffects();
+        });
+    });
+
+    sheet.querySelector(".fx-close").addEventListener("click", () => sheet.classList.add("hidden"));
+
+    openBtn.addEventListener("click", () => {
+        if (moreSheet) moreSheet.classList.add("hidden");
+        if (currentCallType !== "video") {
+            showNiceAlert("Effects can be used during a video call.", { title: "Effects", icon: "fa-wand-magic-sparkles" });
+            return;
+        }
+        syncCallEffectsSheet();
+        sheet.classList.remove("hidden");
+    });
+
+})();
+
+
+// ------------------------------------------------------------
+// 5. CALL-LOG FILTERS + MISSED-CALL LOGGING
+// ------------------------------------------------------------
+
+let callHistoryFilter = "all";
+
+function applyCallHistoryFilter(list) {
+
+    const emptyTitle = document.querySelector("#noCallHistory strong");
+    const emptyText = document.querySelector("#noCallHistory span");
+
+    let out = list;
+
+    if (callHistoryFilter === "missed") out = list.filter(e => e.direction === "missed");
+    else if (callHistoryFilter === "voice") out = list.filter(e => e.callType !== "video");
+    else if (callHistoryFilter === "video") out = list.filter(e => e.callType === "video");
+
+    const names = { all: "No recent calls", missed: "No missed calls", voice: "No voice calls", video: "No video calls" };
+    if (emptyTitle) emptyTitle.textContent = names[callHistoryFilter] || names.all;
+    if (emptyText) emptyText.textContent = callHistoryFilter === "all"
+        ? "Your call history will appear here."
+        : "Nothing matches this filter.";
+
+    return out;
+}
+
+(function wireCallFilterChips() {
+
+    const wrap = document.getElementById("callFilterChips");
+    if (!wrap) return;
+
+    wrap.querySelectorAll("[data-call-filter]").forEach(chip => {
+        chip.addEventListener("click", () => {
+            callHistoryFilter = chip.dataset.callFilter;
+            wrap.querySelectorAll("[data-call-filter]").forEach(c => c.classList.toggle("active", c === chip));
+            renderCallHistory();
+        });
+    });
+
+})();
+
+// an incoming call that the caller hung up on before it was answered
+function markMissedCallIfRinging() {
+
+    if (!pendingOffer || !incomingCall || incomingCall.classList.contains("hidden")) return;
+
+    const list = getCallHistory();
+    const entry = list.find(e => e.direction === "incoming" && e.id === pendingOffer.fromId);
+
+    if (entry) {
+        entry.direction = "missed";
+        localStorage.setItem("siteChatCallHistory", JSON.stringify(list));
+        renderCallHistory();
+    }
+}
+
+
+// ------------------------------------------------------------
+// 6. SWIPE A MESSAGE TO REPLY
+// ------------------------------------------------------------
+
+(function wireSwipeToReply() {
+
+    const list = document.getElementById("messages");
+    if (!list) return;
+
+    let row = null;
+    let startX = 0;
+    let startY = 0;
+    let dx = 0;
+    let locked = false;
+
+    list.addEventListener("touchstart", (e) => {
+        const t = e.touches[0];
+        row = e.target.closest("[data-message-id]");
+        startX = t.clientX;
+        startY = t.clientY;
+        dx = 0;
+        locked = false;
+    }, { passive: true });
+
+    list.addEventListener("touchmove", (e) => {
+
+        if (!row || locked) return;
+
+        const t = e.touches[0];
+        dx = t.clientX - startX;
+        const dy = t.clientY - startY;
+
+        if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > 10) {
+            locked = true;
+            row.style.transform = "";
+            return;
+        }
+
+        if (dx > 0) {
+            row.style.transition = "none";
+            row.style.transform = `translateX(${Math.min(dx, 70)}px)`;
+        }
+
+    }, { passive: true });
+
+    list.addEventListener("touchend", () => {
+
+        if (!row) return;
+
+        row.style.transition = "transform .18s ease";
+        row.style.transform = "";
+
+        if (!locked && dx > 60 && activeChat) {
+            const id = row.dataset.messageId;
+            const msg = (conversations[activeChat.id] || []).find(m => String(m.id) === String(id));
+            if (msg && typeof startReply === "function") startReply(msg);
+        }
+
+        row = null;
+    });
+
 })();
