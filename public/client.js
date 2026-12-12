@@ -19334,7 +19334,7 @@ function loadMyStickers() {
 }
 
 function saveMySticker(url) {
-    const list = [url, ...loadMyStickers().filter(u => u !== url)].slice(0, 60);
+    const list = [url, ...loadMyStickers().filter(u => u !== url)].slice(0, 200);
     localStorage.setItem(MY_STICKERS_KEY, JSON.stringify(list));
     if (activeStickerPack === "mine") renderActiveStickerPack();
 }
@@ -19355,6 +19355,16 @@ function renderMyStickers() {
         pickStickerImage();
     });
     stickerGrid.appendChild(create);
+
+    const bring = document.createElement("button");
+    bring.type = "button";
+    bring.className = "sticker-item sticker-create";
+    bring.textContent = "\u2193 Import";
+    bring.addEventListener("click", (e) => {
+        e.stopPropagation();
+        importStickers();
+    });
+    stickerGrid.appendChild(bring);
 
     loadMyStickers().forEach((url) => {
         const wrap = document.createElement("div");
@@ -19509,4 +19519,35 @@ function openStickerMaker(file) {
         });
     };
     image.src = source;
+}
+
+// bring in sticker files saved from WhatsApp or other apps (kept as they are)
+function importStickers() {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = "image/webp,image/png,image/gif,image/jpeg,.webp";
+    input.multiple = true;
+    input.addEventListener("change", async () => {
+        const files = Array.from(input.files).slice(0, 30);
+        let added = 0;
+
+        for (const file of files) {
+            const type = (file.name.split(".").pop() || "").toLowerCase();
+            if (!["webp", "png", "gif", "jpg", "jpeg"].includes(type) || file.size > 3 * 1024 * 1024) continue;
+            try {
+                const form = new FormData();
+                form.append("file", file);
+                const res = await fetch("/upload", { method: "POST", body: form });
+                const data = await res.json();
+                if (!res.ok || !data.url) continue;
+                saveMySticker(data.url);
+                added++;
+            } catch (error) {
+                console.error("Sticker import failed:", error);
+            }
+        }
+
+        showNiceAlert(`Imported ${added} of ${input.files.length} stickers (30 at a time, under 3 MB each).`, { title: "Stickers" });
+    });
+    input.click();
 }
