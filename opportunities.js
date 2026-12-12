@@ -59,12 +59,42 @@ const CACHE_TIME_MS =
 const FALLBACK_EXPIRY_DAYS = {
     Internships: 45,
     Attachments: 45,
-    Competitions: 60
+    Competitions: 60,
+    KUCCPS: 120,
+    Scholarships: 120,
+    Jobs: 45
 };
 
 const MAX_STORED_PER_CATEGORY = 60;
 
+// KUCCPS, Jobs and Scholarships are also written by ai-updater.js.
+// Searching them here as well keeps them coming when an AI key or
+// quota fails.
 const TYPES = {
+    kuccps: {
+        category: "KUCCPS",
+        queries: year => [
+            `KUCCPS applications ${year} deadline`,
+            `KUCCPS placement announcement ${year}`,
+            `site:kuccps.net ${year}`
+        ]
+    },
+    jobs: {
+        category: "Jobs",
+        queries: year => [
+            `government job vacancies Kenya ${year} apply deadline`,
+            `graduate trainee programme Kenya ${year} apply`,
+            `entry level jobs Kenya fresh graduates ${year}`
+        ]
+    },
+    scholarships: {
+        category: "Scholarships",
+        queries: year => [
+            `scholarships for Kenyan students ${year} apply deadline`,
+            `fully funded scholarship Kenyans ${year}`,
+            `government scholarship Kenya ${year} applications open`
+        ]
+    },
     internships: {
         category: "Internships",
         queries: year => [
@@ -245,7 +275,7 @@ function normalize(item, category) {
         externalLink: link,
         firstSeen: nowIso,
         date: published || nowIso,
-        publishedDate: published || nowIso,
+        publishedDate: published || null,
         lastChecked: nowIso,
         deadline: deadline || null,
         expiresAt: expiryOf(deadline)
@@ -383,19 +413,36 @@ export function registerOpportunitiesRoutes(app, { dataFolder, readArticles, wri
         const store = readArticles ? readArticles() : [];
         const others = store.filter(a => a.category !== category);
 
+        // First date each listing was seen, kept after it is removed so
+        // an expired one can't come back looking new.
+        const seen = (cache.seen ||= {});
+        const keyOf = a => linkKey(a.sourceUrl || a.externalLink || a.url || a.id);
+
         const merged = new Map();
         const add = (item, isFresh) => {
-            const previous = merged.get(item.id);
-            merged.set(item.id, previous
+            const key = keyOf(item);
+            if (isFresh && !item.publishedDate && seen[key]) {
+                item = { ...item, date: seen[key] };
+            }
+            const previous = merged.get(key);
+            merged.set(key, previous
                 ? {
                     ...previous,
                     ...item,
+                    id: previous.id,
+                    // keep a full AI-written article over a search snippet
+                    ...(previous.type === "ai-generated" && item.type !== "ai-generated"
+                        ? { title: previous.title, summary: previous.summary, content: previous.content }
+                        : {}),
+                    deadline: item.deadline || previous.deadline || null,
+                    expiresAt: item.expiresAt || previous.expiresAt || null,
                     firstSeen: previous.firstSeen || item.firstSeen,
                     // keep the earliest known date so age-based expiry isn't reset
                     date: isFresh && !item.publishedDate ? previous.date : (item.date || previous.date),
                     publishedDate: previous.publishedDate || item.publishedDate
                 }
                 : item);
+            seen[key] ||= merged.get(key).date;
         };
 
         (cache[type]?.articles || []).forEach(a => add(a, false));
