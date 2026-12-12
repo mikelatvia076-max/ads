@@ -8585,3 +8585,13 @@ html, body {
 .chat-area > .messages { flex: 1 1 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .gif-item img { min-height: 80px; }
 .emoji-panel { max-height: min(320px, calc(var(--app-height, 100dvh) - 160px)); }
+
+/* photo stickers */
+.photo-sticker { display: block; width: 150px; height: 150px; object-fit: contain; }
+.photo-sticker-save, .my-sticker-remove { border: 0; border-radius: 50%; width: 22px; height: 22px; background: rgba(0,0,0,.55); color: #fff; cursor: pointer; }
+.sticker-item-wrap { position: relative; }
+.my-sticker-thumb { width: 100%; max-width: 64px; aspect-ratio: 1; object-fit: contain; }
+.my-sticker-remove { position: absolute; top: 0; right: 0; }
+.sticker-create { font-size: 13px !important; border: 1px dashed #64748b !important; border-radius: 10px; min-height: 64px; }
+.sticker-canvas { width: 200px; height: 200px; display: block; margin: 0 auto 10px; }
+.sticker-caption { width: 100%; padding: 10px; margin-bottom: 10px; border-radius: 8px; border: 1px solid #64748b; background: #fff; color: #111; }

@@ -3898,6 +3898,14 @@ function sanitizeAttachment(att) {
     // placeholders (no real file) must never be re-sent or forwarded
     if (att.viewOnce) return null;
 
+    // photo stickers may only point at files uploaded to this server
+    if (att.kind === "sticker" && att.url) {
+        const url = String(att.url);
+        return /^\/uploads\/[\w.-]+$/.test(url)
+            ? { kind: "sticker", url, emoji: "🖼️" }
+            : null;
+    }
+
     if (att.kind === "location") {
 
         const lat = Number(att.lat);

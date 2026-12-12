@@ -11919,6 +11919,10 @@ function renderAttachment(
     const rich = renderRichAttachment(att);
     if (rich) return rich;
 
+    if (att.kind === "sticker" && att.url) {
+        return buildPhotoSticker(att.url);
+    }
+
     if (
         att.kind === "sticker"
     ) {
@@ -12458,6 +12462,7 @@ const EMOJI_CATEGORIES = [
 
 const STICKER_PACKS = [
     { key: "favorites", label: "⭐ Favorites", items: [] }, // populated live from localStorage
+    { key: "mine", label: "➕ My stickers", items: [] }, // photos turned into stickers
     { key: "classic", label: "Classic", items: [
         "😂","😍","🥳","😎","🤩","😭","😱","🥺",
         "😡","🤔","👍","👏","🙌","🔥","💯","❤️",
@@ -12680,6 +12685,11 @@ function renderActiveStickerPack() {
     if (!stickerGrid) return;
 
     stickerGrid.innerHTML = "";
+
+    if (activeStickerPack === "mine") {
+        renderMyStickers();
+        return;
+    }
 
     const pack = STICKER_PACKS.find((p) => p.key === activeStickerPack);
 
@@ -19307,3 +19317,196 @@ async function switchToVideo() {
 }
 
 document.getElementById("toVideoBtn")?.addEventListener("click", switchToVideo);
+
+
+// ============================================================
+// MY STICKERS: make one from a photo or GIF
+// (the list is remembered on this device)
+// ============================================================
+const MY_STICKERS_KEY = "siteChatMyStickers";
+
+function loadMyStickers() {
+    try {
+        return JSON.parse(localStorage.getItem(MY_STICKERS_KEY) || "[]");
+    } catch (e) {
+        return [];
+    }
+}
+
+function saveMySticker(url) {
+    const list = [url, ...loadMyStickers().filter(u => u !== url)].slice(0, 60);
+    localStorage.setItem(MY_STICKERS_KEY, JSON.stringify(list));
+    if (activeStickerPack === "mine") renderActiveStickerPack();
+}
+
+function sendPhotoSticker(url) {
+    if (!activeChat) return;
+    socket.emit("chat-message", { toId: activeChat.id, attachment: { kind: "sticker", url } });
+    closeEmojiPanel();
+}
+
+function renderMyStickers() {
+    const create = document.createElement("button");
+    create.type = "button";
+    create.className = "sticker-item sticker-create";
+    create.textContent = "+ Create";
+    create.addEventListener("click", (e) => {
+        e.stopPropagation();
+        pickStickerImage();
+    });
+    stickerGrid.appendChild(create);
+
+    loadMyStickers().forEach((url) => {
+        const wrap = document.createElement("div");
+        wrap.className = "sticker-item-wrap";
+
+        const send = document.createElement("button");
+        send.type = "button";
+        send.className = "sticker-item";
+        send.title = "Send sticker";
+        const img = document.createElement("img");
+        img.src = url;
+        img.alt = "Sticker";
+        img.className = "my-sticker-thumb";
+        send.appendChild(img);
+        send.addEventListener("click", () => sendPhotoSticker(url));
+
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "my-sticker-remove";
+        remove.title = "Remove sticker";
+        remove.textContent = "\u00d7";
+        remove.addEventListener("click", (e) => {
+            e.stopPropagation();
+            localStorage.setItem(MY_STICKERS_KEY, JSON.stringify(loadMyStickers().filter(u => u !== url)));
+            renderActiveStickerPack();
+        });
+
+        wrap.append(send, remove);
+        stickerGrid.appendChild(wrap);
+    });
+}
+
+// a photo sticker inside the chat, with a button to keep a copy
+function buildPhotoSticker(url) {
+    const wrap = document.createElement("div");
+    wrap.className = "sticker-msg-wrap";
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = "Sticker";
+    img.className = "photo-sticker";
+    const keep = document.createElement("button");
+    keep.type = "button";
+    keep.className = "photo-sticker-save";
+    keep.title = "Save to My stickers";
+    keep.textContent = "\u2606";
+    keep.addEventListener("click", (e) => {
+        e.stopPropagation();
+        saveMySticker(url);
+        keep.textContent = "\u2605";
+    });
+    wrap.append(img, keep);
+    return wrap;
+}
+
+function pickStickerImage() {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = "image/*";
+    input.addEventListener("change", () => {
+        if (input.files[0]) openStickerMaker(input.files[0]);
+    });
+    input.click();
+}
+
+async function uploadSticker(blob, filename) {
+    const form = new FormData();
+    form.append("file", blob, filename);
+    const res = await fetch("/upload", { method: "POST", body: form });
+    const data = await res.json();
+    if (!res.ok || !data.url) throw new Error("upload failed");
+    saveMySticker(data.url);
+    sendPhotoSticker(data.url);
+}
+
+function openStickerMaker(file) {
+    const isGif = file.type === "image/gif";
+    if (isGif && file.size > 3 * 1024 * 1024) {
+        showNiceAlert("Choose a GIF smaller than 3 MB.", { title: "Sticker" });
+        return;
+    }
+
+    const image = new Image();
+    const source = URL.createObjectURL(file);
+
+    image.onerror = () => showNiceAlert("That picture couldn't be opened.", { title: "Sticker" });
+    image.onload = () => {
+        const overlay = document.createElement("div");
+        overlay.className = "forgot-modal-overlay";
+        overlay.style.zIndex = "99999";
+        overlay.innerHTML = `
+            <div class="forgot-modal">
+                <h2>New sticker</h2>
+                <canvas class="sticker-canvas" width="512" height="512"></canvas>
+                <input class="sticker-caption" type="text" maxlength="24" placeholder="Add words (optional)">
+                <button class="forgot-modal-submit sticker-send">Save and send</button>
+                <button class="modal-secondary-btn sticker-cancel">Cancel</button>
+            </div>`;
+        document.body.appendChild(overlay);
+        overlay.addEventListener("click", e => e.stopPropagation());
+
+        const canvas = overlay.querySelector("canvas");
+        const caption = overlay.querySelector(".sticker-caption");
+        const ctx = canvas.getContext("2d");
+        // GIFs are sent as they are, so they keep moving
+        if (isGif) caption.style.display = "none";
+
+        const draw = () => {
+            ctx.clearRect(0, 0, 512, 512);
+            const side = Math.min(image.width, image.height); // centre square crop
+            ctx.save();
+            ctx.beginPath();
+            if (ctx.roundRect) ctx.roundRect(0, 0, 512, 512, 72);
+            else ctx.rect(0, 0, 512, 512);
+            ctx.clip();
+            ctx.drawImage(image, (image.width - side) / 2, (image.height - side) / 2, side, side, 0, 0, 512, 512);
+            ctx.restore();
+            if (caption.value && !isGif) {
+                ctx.font = "bold 58px sans-serif";
+                ctx.textAlign = "center";
+                ctx.lineWidth = 12;
+                ctx.lineJoin = "round";
+                ctx.strokeStyle = "#000";
+                ctx.fillStyle = "#fff";
+                ctx.strokeText(caption.value, 256, 470, 480);
+                ctx.fillText(caption.value, 256, 470, 480);
+            }
+        };
+        draw();
+        caption.addEventListener("input", draw);
+
+        const close = () => {
+            overlay.remove();
+            URL.revokeObjectURL(source);
+        };
+        overlay.querySelector(".sticker-cancel").addEventListener("click", close);
+
+        const sendBtn = overlay.querySelector(".sticker-send");
+        sendBtn.addEventListener("click", async () => {
+            sendBtn.disabled = true;
+            try {
+                if (isGif) {
+                    await uploadSticker(file, "sticker.gif");
+                } else {
+                    const blob = await new Promise(done => canvas.toBlob(done, "image/webp", 0.9));
+                    await uploadSticker(blob, blob.type === "image/webp" ? "sticker.webp" : "sticker.png");
+                }
+                close();
+            } catch (error) {
+                sendBtn.disabled = false;
+                showNiceAlert("Couldn't upload the sticker. Try again.", { title: "Sticker" });
+            }
+        });
+    };
+    image.src = source;
+}
