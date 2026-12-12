@@ -931,7 +931,7 @@ document.addEventListener("click", function () {
 
     <div class="section-heading">
         <h2>Trending Now</h2>
-        <p>Most searched institutions and most viewed updates this week.</p>
+        <p>Popular institutions and the latest updates.</p>
     </div>
 
     <div class="trending-columns">
@@ -952,7 +952,7 @@ document.addEventListener("click", function () {
 
         <div class="trending-col">
 
-            <h3><i class="fa-solid fa-chart-line"></i> Most Viewed Updates</h3>
+            <h3><i class="fa-solid fa-chart-line"></i> Latest Updates</h3>
 
             <ol id="trendingArticles">
                 <li><a href="category.html?type=kuccps">KUCCPS Second Revision Window</a></li>
@@ -1444,6 +1444,37 @@ document.addEventListener("click", function () {
 <script src="university-videos.js"></script>
 <script src="university-feed-widget.js"></script>
 <script src="/pwa-register.js"></script>
+
+<!-- Latest Updates: newest unexpired articles. The links written in
+     the HTML above stay only if this request fails. -->
+<script>
+(function () {
+    var list = document.getElementById("trendingArticles");
+    if (!list) return;
+
+    var wanted = ["HELB", "KUCCPS", "Scholarships", "Jobs", "University Alerts"];
+
+    fetch("/api/content", { cache: "no-store" })
+        .then(function (r) { return r.ok ? r.json() : []; })
+        .then(function (articles) {
+            var latest = articles
+                .filter(function (a) { return a.id && wanted.indexOf(a.category) !== -1; })
+                .slice(0, 5);
+            if (!latest.length) return;
+
+            list.innerHTML = "";
+            latest.forEach(function (a) {
+                var link = document.createElement("a");
+                link.href = "article.html?id=" + encodeURIComponent(a.id);
+                link.textContent = a.title;
+                var li = document.createElement("li");
+                li.appendChild(link);
+                list.appendChild(li);
+            });
+        })
+        .catch(function () {});
+})();
+</script>
 
 
 </body>

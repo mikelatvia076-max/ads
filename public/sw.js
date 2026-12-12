@@ -15,7 +15,7 @@
 //    constantly.
 // ============================================================
 
-const CACHE_NAME = "campus-hub-cache-v1";
+const CACHE_NAME = "campus-hub-cache-v2";
 
 // Static assets worth pre-caching for speed. Deliberately does
 // NOT include index.html/nodi.html - those are navigation

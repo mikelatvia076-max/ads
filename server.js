@@ -6055,15 +6055,20 @@ function isArticleExpired(
 
     if (explicitExpiry) {
 
+        // A date with no time means "until the end of that day in
+        // Kenya" - same rule as parseExpiry() in ai-updater.js.
         const expiry =
             new Date(
-                explicitExpiry
+                /^\d{4}-\d{2}-\d{2}$/.test(String(explicitExpiry))
+                    ? `${explicitExpiry}T23:59:59+03:00`
+                    : explicitExpiry
             );
 
-        return (
-            !isNaN(expiry) &&
-            expiry < now
-        );
+        // An unreadable date falls through to the age rule below.
+        if (!isNaN(expiry)) {
+
+            return expiry < now;
+        }
     }
 
     const fallbackDays =

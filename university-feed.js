@@ -279,6 +279,9 @@ async function fetchGNewsSearch(query) {
         `?q=${encodeURIComponent(query)}` +
         `&lang=en` +
         `&max=6` +
+        // Newest first, and nothing older than 45 days.
+        `&sortby=publishedAt` +
+        `&from=${new Date(Date.now() - 45 * 86400000).toISOString().slice(0, 19)}Z` +
         `&apikey=${encodeURIComponent(GNEWS_API_KEY)}`;
 
     const response =

@@ -19,8 +19,6 @@ on the server — powered by GNews, not AI-generated).
 
 (function () {
 
-    const STORAGE_KEY = "hsc_my_campus";
-
     const CATEGORY_META = {
         news: { label: "📰 News", cssClass: "cat-news" },
         announcements: { label: "📢 Announcements", cssClass: "cat-announcements" },
@@ -121,52 +119,38 @@ on the server — powered by GNews, not AI-generated).
         return section;
     }
 
-    function populateInstitutionSelect(institutions) {
+    // app.js uses its own short keys ("uon") and some shorter names,
+    // so match its institution to the server's list by name.
+    const NAME_ALIASES = {
+        "jkuat": "jomo kenyatta university of agriculture and technology",
+        "cooperative university of kenya": "the co operative university of kenya",
+        "koitaleel samoei university college": "koitalel arap samoei university college",
+        "bomet university college": "bomet university"
+    };
 
-        const select = document.getElementById("myCampusSelect");
+    function normalise(name) {
 
-        if (!select) return;
-
-        // Replace whatever placeholder options index.html shipped with
-        // (previously a hardcoded list of 7) with the full, live list
-        // of CUE-accredited universities served by the backend, so the
-        // dropdown always matches university-feed.js exactly.
-        select.innerHTML = "";
-
-        const placeholder = document.createElement("option");
-        placeholder.value = "";
-        placeholder.textContent = "Select your institution...";
-        select.appendChild(placeholder);
-
-        institutions
-            .slice()
-            .sort((a, b) => a.name.localeCompare(b.name))
-            .forEach(({ id, name }) => {
-
-                const option = document.createElement("option");
-                option.value = id;
-                option.textContent = name;
-                select.appendChild(option);
-            });
+        return String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
     }
 
-    async function loadInstitutionList() {
+    let serverList = null;
 
-        try {
+    async function findServerId(name) {
+
+        if (!serverList) {
 
             const response = await fetch("/api/university-feed/institutions");
             const data = await response.json();
 
-            if (data.success && Array.isArray(data.institutions)) {
+            if (!data.success) return null;
 
-                populateInstitutionSelect(data.institutions);
-            }
-
-        } catch (error) {
-
-            console.error("My Campus institution list error:", error);
-            // Leave whatever options index.html already has as a fallback.
+            serverList = data.institutions;
         }
+
+        const wanted = NAME_ALIASES[normalise(name)] || normalise(name);
+        const match = serverList.find(i => normalise(i.name) === wanted);
+
+        return match ? match.id : null;
     }
 
     function renderLoading(container) {
@@ -248,118 +232,63 @@ on the server — powered by GNews, not AI-generated).
             const result = document.getElementById("myCampusResult");
             const changeLink = document.getElementById("myCampusChangeLink");
 
-            if (result && changeLink) {
-
-                result.insertBefore(feedContainer, changeLink);
-
-            } else if (result) {
-
-                result.appendChild(feedContainer);
-            }
+            if (result) result.insertBefore(feedContainer, changeLink);
         }
 
         return feedContainer;
     }
 
-    function showResult(institutionId, institutionName) {
+    async function showFeed() {
 
-        const picker = document.getElementById("myCampusPicker");
         const result = document.getElementById("myCampusResult");
         const nameEl = document.getElementById("myCampusName");
 
-        if (picker) picker.hidden = true;
-        if (result) result.hidden = false;
-        if (nameEl) nameEl.textContent = institutionName;
+        if (!result || result.hidden || !nameEl) return;
 
-        ensureFeedContainer();
-        renderFeed(institutionId);
-    }
-
-    // Overrides any earlier definition from app.js — this is the
-    // real, API-backed version.
-    window.setMyCampus = function () {
-
-        const select = document.getElementById("myCampusSelect");
-
-        if (!select || !select.value) {
-
-            alert("Please select your institution first.");
-            return;
-        }
-
-        const institutionId = select.value;
-        const institutionName = select.options[select.selectedIndex].text;
+        const feedContainer = ensureFeedContainer();
+        feedContainer.innerHTML = "";
 
         try {
 
-            localStorage.setItem(
-                STORAGE_KEY,
-                JSON.stringify({ id: institutionId, name: institutionName })
-            );
+            // The feed covers universities only; TVETs and colleges
+            // keep just the link cards.
+            const id = await findServerId(nameEl.textContent);
 
-        } catch {
+            if (id) await renderFeed(id);
 
-            // localStorage unavailable — feed still works for this visit
+        } catch (error) {
+
+            console.error("My Campus feed error:", error);
+            renderError(feedContainer);
         }
+    }
 
-        showResult(institutionId, institutionName);
+    const baseSetMyCampus = window.setMyCampus;
+    const baseClearMyCampus = window.clearMyCampus;
+
+    window.setMyCampus = function () {
+
+        baseSetMyCampus();
+        showFeed();
     };
 
     window.clearMyCampus = function () {
 
-        try {
+        baseClearMyCampus();
 
-            localStorage.removeItem(STORAGE_KEY);
-
-        } catch {
-
-            // ignore
-        }
-
-        const picker = document.getElementById("myCampusPicker");
-        const result = document.getElementById("myCampusResult");
-        const select = document.getElementById("myCampusSelect");
-
-        if (picker) picker.hidden = false;
-        if (result) result.hidden = true;
-        if (select) select.value = "";
+        const feedContainer = document.getElementById("myCampusFeed");
+        if (feedContainer) feedContainer.innerHTML = "";
     };
 
-    function restoreSavedCampus() {
-
-        let saved = null;
-
-        try {
-
-            saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
-
-        } catch {
-
-            saved = null;
-        }
-
-        if (!saved || !saved.id) return;
-
-        const select = document.getElementById("myCampusSelect");
-
-        if (select) select.value = saved.id;
-
-        showResult(saved.id, saved.name);
-    }
-
-    async function init() {
-
-        await loadInstitutionList();
-        restoreSavedCampus();
-    }
-
+    // app.js restores a saved campus on DOMContentLoaded and was
+    // registered first, so the panel is ready by the time this runs.
     if (document.readyState === "loading") {
 
-        document.addEventListener("DOMContentLoaded", init);
+        document.addEventListener("DOMContentLoaded", showFeed);
 
     } else {
 
-        init();
+        showFeed();
     }
 
 })();

@@ -510,6 +510,18 @@ function saveArticles(
 // nor a determinable age (e.g. missing "date") are kept, since we
 // can't safely judge them as stale.
 
+// A date with no time ("2026-12-12") means "until the end of that day
+// in Kenya", not midnight UTC (3am Nairobi) as it starts.
+function parseExpiry(value) {
+
+    return new Date(
+        /^\d{4}-\d{2}-\d{2}$/.test(String(value))
+            ? `${value}T23:59:59+03:00`
+            : value
+    );
+}
+
+
 function pruneExpiredArticles(
     articles
 ) {
@@ -531,7 +543,7 @@ function pruneExpiredArticles(
             if (explicitExpiry) {
 
                 const expiry =
-                    new Date(
+                    parseExpiry(
                         explicitExpiry
                     );
 
@@ -547,7 +559,10 @@ function pruneExpiredArticles(
                     return false;
                 }
 
-                return true;
+                if (!isNaN(expiry)) {
+
+                    return true;
+                }
             }
 
 
@@ -2834,6 +2849,28 @@ async function processSource(
         }
 
 
+        // Don't spend an AI call writing something that is already
+        // expired and would be deleted at the end of the run.
+        const maxAgeDays =
+            FALLBACK_EXPIRY_DAYS[config.category];
+
+        const alreadyExpired =
+            item.expiryDate
+                ? parseExpiry(item.expiryDate) < new Date()
+                : Boolean(item.publishedDate) &&
+                  (Date.now() - new Date(item.publishedDate)) /
+                      86400000 > maxAgeDays;
+
+        if (alreadyExpired) {
+
+            console.log(
+                `Skipped already-expired item: ${item.title}`
+            );
+
+            continue;
+        }
+
+
         // Extra protection for Scholarships
         if (
             config.category === "Scholarships" &&
@@ -3077,6 +3114,68 @@ async function processSource(
 
 
 // ========================================
+// SAVE PROGRESS
+// ========================================
+// Called after every category, so a restart, crash or sleeping host
+// part-way through a run no longer throws away everything it found.
+// Also keeps anything the server wrote to the file in the meantime.
+
+function saveProgress(
+    articles
+) {
+
+    const articleKey =
+        a => a.sourceUrl || a.link || a.id || a.title;
+
+    const known =
+        new Set(
+            articles.map(articleKey)
+        );
+
+    const merged = [
+        ...articles,
+        ...loadArticles().filter(
+            a => !known.has(articleKey(a))
+        )
+    ];
+
+    // An article with no date at all could never age out.
+    for (const a of merged) {
+
+        if (
+            !(a.date || a.updated || a.lastChecked ||
+              a.publishedDate || a.updatedAt)
+        ) {
+
+            a.lastChecked =
+                new Date().toISOString();
+        }
+    }
+
+    const kept =
+        pruneExpiredArticles(
+            merged
+        );
+
+    // newest first
+    kept.sort(
+        (a, b) =>
+            new Date(b.date || 0) -
+            new Date(a.date || 0)
+    );
+
+    saveArticles(
+        kept
+    );
+
+    return {
+        total: kept.length,
+        expired: merged.length - kept.length
+    };
+}
+
+
+// ========================================
 // MAIN
 // ========================================
 
@@ -3256,6 +3355,11 @@ async function main() {
         }
 
 
+        saveProgress(
+            articles
+        );
+
+
         // Pace requests so we never burst past a provider's
         // requests-per-minute limit.
         await sleep(
@@ -3264,65 +3368,10 @@ async function main() {
     }
 
 
-    // The server's NewsData sweep (University Rumours / University
-    // Alerts) writes to the same articles.json while this script is
-    // busy with its slow provider calls. This script loaded its copy
-    // at the start, so saving it as-is would erase whatever the server
-    // saved in the meantime. Merge in anything on disk that this run
-    // doesn't already hold before writing.
-    {
-        const articleKey =
-            a => a.sourceUrl || a.link || a.id || a.title;
-
-        const known =
-            new Set(
-                articles.map(articleKey)
-            );
-
-        for (
-            const onDisk of loadArticles()
-        ) {
-
-            if (
-                !known.has(
-                    articleKey(onDisk)
-                )
-            ) {
-
-                articles.push(
-                    onDisk
-                );
-            }
-        }
-    }
-
-    const beforeExpiry =
-        articles.length;
-
-    articles =
-        pruneExpiredArticles(
+    const result =
+        saveProgress(
             articles
         );
-
-    const expiredCount =
-        beforeExpiry - articles.length;
-
-
-    // newest first
-    articles.sort(
-        (a, b) =>
-            new Date(
-                b.date || 0
-            ) -
-            new Date(
-                a.date || 0
-            )
-    );
-
-
-    saveArticles(
-        articles
-    );
 
 
     console.log("");
@@ -3332,11 +3381,11 @@ async function main() {
     );
 
     console.log(
-        `TOTAL ARTICLES: ${articles.length}`
+        `TOTAL ARTICLES: ${result.total}`
     );
 
     console.log(
-        `EXPIRED & REMOVED: ${expiredCount}`
+        `EXPIRED & REMOVED: ${result.expired}`
     );
 
     console.log(
